@@ -45,79 +45,78 @@ easy_label/
 │   ├── SPECIFICATION.md           # Functional & UX specification
 │   └── ARCHITECTURE.md            # This file
 ├── src/
-│   └── easy_label/
-│       ├── __init__.py            # Entry point main()
-│       ├── __main__.py            # Supports `python -m easy_label`
-│       ├── app.py                 # QApplication bootstrap, theme loader, DI wiring
-│       ├── config/
-│       │   ├── __init__.py
-│       │   ├── settings.py        # Theme, precision options, toggles, recent paths
-│       │   └── shortcuts.py       # LabelImg-compatible keymap
-│       │
-│       ├── core/                  # PURE PYTHON (0% PyQt6)
-│       │   ├── __init__.py
-│       │   ├── geometry.py        # BBox2D (float64 [0.0, W] x [0.0, H]), clamp, snap, IoU
-│       │   ├── models.py          # Annotation base, BBoxAnnotation, ImageRecord, LabelClass, Dataset
-│       │   ├── classes.py         # ClassRegistry (ID, name, color, 1-9 hotkeys)
-│       │   └── validation.py      # Bounds, non-zero area, duplicate/integrity checks
-│       │
-│       ├── formats/               # Extensible Format Adapter / Plugin layer
-│       │   ├── __init__.py
-│       │   ├── base.py            # AnnotationFormat ABC + FormatRegistry
-│       │   ├── yolo.py            # YOLO (.txt + classes.txt / data.yaml)
-│       │   ├── pascal_voc.py      # Pascal VOC (.xml — configurable float/int)
-│       │   └── coco.py            # COCO (.json — dataset-level load/save)
-│       │
-│       ├── services/              # Application services (UI-agnostic)
-│       │   ├── __init__.py
-│       │   ├── image_loader.py    # Multi-format loader (8/16-bit TIFF, EXIF orientation + warning)
-│       │   ├── workspace.py       # Image/label folder state, filter status, auto-save
-│       │   └── converter.py       # Lossless Convert/Export across formats
-│       │
-│       ├── ui/                    # PyQt6 presentation layer (100% Python)
-│       │   ├── __init__.py
-│       │   ├── main_window.py     # MainWindow, menus, toolbars, status bar, dock wiring
-│       │   ├── commands.py        # QUndoCommand subclasses for QUndoStack
-│       │   ├── canvas/            # QGraphicsView / QGraphicsScene engine
-│       │   │   ├── __init__.py
-│       │   │   ├── scene.py       # AnnotationScene (background pixmap + AnnotationItems)
-│       │   │   ├── view.py        # AnnotationView (cursor-centered zoom, pan, tool dispatch)
-│       │   │   ├── items/
-│       │   │   │   ├── __init__.py
-│       │   │   │   ├── base_item.py   # Common interface for future OBB/Polygon items
-│       │   │   │   ├── bbox_item.py   # BBoxItem (border, center dot/crosshair, label, WxH)
-│       │   │   │   └── handle_item.py # 8 precision corner/edge resize handles
-│       │   │   ├── overlays/
-│       │   │   │   ├── __init__.py
-│       │   │   │   ├── crosshair.py   # Full-canvas cursor crosshair
-│       │   │   │   ├── pixel_grid.py  # High-zoom pixel boundary grid
-│       │   │   │   └── loupe.py       # Magnifier widget/overlay around cursor
-│       │   │   └── tools/
-│       │   │       ├── __init__.py
-│       │   │       ├── base_tool.py   # Tool state-machine interface
-│       │   │       ├── select_tool.py # Select, move, resize existing boxes
-│       │   │       ├── draw_bbox_tool.py # Dual Click-Drag & 2-Click creation
-│       │   │       └── pan_tool.py    # Viewport panning (Space / middle mouse)
-│       │   ├── panels/
-│       │   │   ├── __init__.py
-│       │   │   ├── file_list_panel.py   # Image list + search + All/Labeled/Unlabeled filter
-│       │   │   ├── label_list_panel.py  # Per-image box list + per-box visibility toggle
-│       │   │   ├── class_panel.py       # Class CRUD, colors, per-class visibility, 1-9 keys
-│       │   │   └── inspector_panel.py   # Exact numeric editing (xmin/ymin/xmax/ymax & cx/cy/w/h)
-│       │   ├── dialogs/
-│       │   │   ├── __init__.py
-│       │   │   ├── class_picker.py      # Optional post-draw class picker popup
-│       │   │   ├── export_dialog.py     # Format conversion & precision configuration
-│       │   │   └── settings_dialog.py   # Display toggles, snap-to-pixel, VOC mode, auto-save
-│       │   └── themes/
-│       │       ├── __init__.py
-│       │       ├── dark.qss             # Default Dark Mode stylesheet
-│       │       └── light.qss            # Light Mode stylesheet
-│       │
-│       └── assets/
-│           └── icons/             # HiDPI SVG icons
+│   ├── __init__.py            # Entry point main()
+│   ├── __main__.py            # Supports `python -m src`
+│   ├── app.py                 # QApplication bootstrap, theme loader, DI wiring
+│   ├── config/
+│   │   ├── __init__.py
+│   │   ├── settings.py        # Theme, precision options, toggles, recent paths
+│   │   └── shortcuts.py       # LabelImg-compatible keymap
+│   │
+│   ├── core/                  # PURE PYTHON (0% PyQt6)
+│   │   ├── __init__.py
+│   │   ├── geometry.py        # BBox2D (float64 [0.0, W] x [0.0, H]), clamp, snap, IoU
+│   │   ├── models.py          # Annotation base, BBoxAnnotation, ImageRecord, LabelClass, Dataset
+│   │   ├── classes.py         # ClassRegistry (ID, name, color, 1-9 hotkeys)
+│   │   └── validation.py      # Bounds, non-zero area, duplicate/integrity checks
+│   │
+│   ├── formats/               # Extensible Format Adapter / Plugin layer
+│   │   ├── __init__.py
+│   │   ├── base.py            # AnnotationFormat ABC + FormatRegistry
+│   │   ├── yolo.py            # YOLO (.txt + classes.txt / data.yaml)
+│   │   ├── pascal_voc.py      # Pascal VOC (.xml — configurable float/int)
+│   │   └── coco.py            # COCO (.json — dataset-level load/save)
+│   │
+│   ├── services/              # Application services (UI-agnostic)
+│   │   ├── __init__.py
+│   │   ├── image_loader.py    # Multi-format loader (8/16-bit TIFF, EXIF orientation + warning)
+│   │   ├── workspace.py       # Image/label folder state, filter status, auto-save
+│   │   └── converter.py       # Lossless Convert/Export across formats
+│   │
+│   ├── ui/                    # PyQt6 presentation layer (100% Python)
+│   │   ├── __init__.py
+│   │   ├── main_window.py     # MainWindow, menus, toolbars, status bar, dock wiring
+│   │   ├── commands.py        # QUndoCommand subclasses for QUndoStack
+│   │   ├── canvas/            # QGraphicsView / QGraphicsScene engine
+│   │   │   ├── __init__.py
+│   │   │   ├── scene.py       # AnnotationScene (background pixmap + AnnotationItems)
+│   │   │   ├── view.py        # AnnotationView (cursor-centered zoom, pan, tool dispatch)
+│   │   │   ├── items/
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── base_item.py   # Common interface for future OBB/Polygon items
+│   │   │   │   ├── bbox_item.py   # BBoxItem (border, center dot/crosshair, label, WxH)
+│   │   │   │   └── handle_item.py # 8 precision corner/edge resize handles
+│   │   │   ├── overlays/
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── crosshair.py   # Full-canvas cursor crosshair
+│   │   │   │   ├── pixel_grid.py  # High-zoom pixel boundary grid
+│   │   │   │   └── loupe.py       # Magnifier widget/overlay around cursor
+│   │   │   └── tools/
+│   │   │       ├── __init__.py
+│   │   │       ├── base_tool.py   # Tool state-machine interface
+│   │   │       ├── select_tool.py # Select, move, resize existing boxes
+│   │   │       ├── draw_bbox_tool.py # Dual Click-Drag & 2-Click creation
+│   │   │       └── pan_tool.py    # Viewport panning (Space / middle mouse)
+│   │   ├── panels/
+│   │   │   ├── __init__.py
+│   │   │   ├── file_list_panel.py   # Image list + search + All/Labeled/Unlabeled filter
+│   │   │   ├── label_list_panel.py  # Per-image box list + per-box visibility toggle
+│   │   │   ├── class_panel.py       # Class CRUD, colors, per-class visibility, 1-9 keys
+│   │   │   └── inspector_panel.py   # Exact numeric editing (xmin/ymin/xmax/ymax & cx/cy/w/h)
+│   │   ├── dialogs/
+│   │   │   ├── __init__.py
+│   │   │   ├── class_picker.py      # Optional post-draw class picker popup
+│   │   │   ├── export_dialog.py     # Format conversion & precision configuration
+│   │   │   └── settings_dialog.py   # Display toggles, snap-to-pixel, VOC mode, auto-save
+│   │   └── themes/
+│   │       ├── __init__.py
+│   │       ├── dark.qss             # Default Dark Mode stylesheet
+│   │       └── light.qss            # Light Mode stylesheet
+│   │
+│   └── assets/
+│       └── icons/             # HiDPI SVG icons
 │
-└── tests/                         # Mirrors src/easy_label/
+└── tests/                         # Mirrors src/
     ├── conftest.py
     ├── fixtures/                  # Sample images (EXIF rotated, 16-bit TIFF) & YOLO/VOC/COCO files
     ├── core/
@@ -167,7 +166,7 @@ This guarantees all views remain strictly consistent and Undo/Redo works uniform
 ## 4. Extension Points
 
 1. **Adding a New Annotation Format (e.g., CreateML, LabelMe, CSV):**
-   - Create a new module in `src/easy_label/formats/` subclassing `AnnotationFormat` (`formats/base.py`).
+   - Create a new module in `src/formats/` subclassing `AnnotationFormat` (`formats/base.py`).
    - Register it in `FormatRegistry`. No changes required in `core/` or `ui/canvas/`.
 2. **Adding Future Geometries (OBB, Polygon, Keypoint):**
    - Add a new geometry dataclass in `core/geometry.py` and `Annotation` subclass in `core/models.py`.

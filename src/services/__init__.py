@@ -1,0 +1,33 @@
+"""UI-agnostic application services (image loader, workspace, converter)."""
+
+from __future__ import annotations
+
+from src.services.converter import ConversionResult, ConverterService
+from src.services.image_loader import (
+    EXIF_ORIENTATION_LABELS,
+    EXIF_ORIENTATION_TAG,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    ImageMetadata,
+    LoadedImage,
+    is_supported_image,
+    load_image,
+    probe_image_metadata,
+    scan_image_folder,
+)
+from src.services.workspace import FilterMode, WorkspaceService
+
+__all__ = [
+    "ConversionResult",
+    "ConverterService",
+    "EXIF_ORIENTATION_LABELS",
+    "EXIF_ORIENTATION_TAG",
+    "FilterMode",
+    "ImageMetadata",
+    "LoadedImage",
+    "SUPPORTED_IMAGE_EXTENSIONS",
+    "WorkspaceService",
+    "is_supported_image",
+    "load_image",
+    "probe_image_metadata",
+    "scan_image_folder",
+]

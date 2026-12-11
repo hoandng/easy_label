@@ -8,7 +8,7 @@ This file defines the mandatory architectural rules, coordinate-precision invari
 
 ## 1. Project Overview & Scope
 
-- **App:** Desktop image annotation tool in **PyQt6** (`src/easy_label/`, managed with `uv`).
+- **App:** Desktop image annotation tool in **PyQt6** (`src/`, managed with `uv`).
 - **v1 Geometry Scope:** 2D Axis-Aligned Bounding Boxes (`BBox2D`). Keep core models (`Annotation`) and canvas items (`BaseAnnotationItem`) extensible so OBB and Polygon can be added later without breaking v1.
 - **UI Language & Theme:** English UI (standard CV/ML terminology), Dark Mode by default with a Light Mode toggle.
 
@@ -35,7 +35,7 @@ This file defines the mandatory architectural rules, coordinate-precision invari
 
 ## 3. Architectural & Dependency Rules
 
-The codebase follows a strict **Layered (Pure Core)** architecture under `src/easy_label/`:
+The codebase follows a strict **Layered (Pure Core)** architecture under `src/`:
 
 | Layer | Directory | Allowed Imports | Forbidden Imports |
 | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ The codebase follows a strict **Layered (Pure Core)** architecture under `src/ea
 
 ## 5. Testing & Verification Standards
 
-1. Mirror `src/easy_label/` under `tests/` (`tests/core/`, `tests/formats/`, `tests/services/`, `tests/ui/`).
+1. Mirror `src/` under `tests/` (`tests/core/`, `tests/formats/`, `tests/services/`, `tests/ui/`).
 2. Use `pytest` for pure Python layers and `pytest-qt` (`qtbot`) for UI/canvas tests.
 3. **Mandatory test coverage for every change to `core/` or `formats/`:**
    - Edge cases at `[0.0, 0.0]`, `[W, H]`, and sub-pixel coordinates (e.g., `12.375`).
