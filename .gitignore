@@ -1,10 +1,50 @@
 # Python-generated files
 __pycache__/
-*.py[oc]
+*.py[cod]
+*$py.class
+*.so
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
+*.egg
+.installed.cfg
 
 # Virtual environments
-.venv
+.venv/
+venv/
+env/
+ENV/
+
+# Testing, coverage & type/lint caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Packaging / executable builds (e.g. PyInstaller / Nuitka)
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & local environment overrides
+*.log
+.env
+.env.local
