@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ from src.services.image_loader import probe_image_metadata, scan_image_folder
 FilterMode = Literal["all", "labeled", "unlabeled"]
 
 _IGNORED_YOLO_TXT_NAMES: frozenset[str] = frozenset({"classes.txt", "readme.txt", "notes.txt"})
+DEFAULT_REJECTED_DIR_NAME: str = "rejected"
 
 
 @dataclass(frozen=True)
@@ -46,11 +48,14 @@ class DiscoveredLabelSource:
 
 @dataclass(frozen=True)
 class DeleteImageResult:
-    """Summary of files removed or updated when deleting an image from the workspace."""
+    """Summary of files moved, removed, or updated when deleting an image from the workspace."""
 
     image_path: Path
     deleted_label_paths: tuple[Path, ...]
     updated_dataset_file: Path | None = None
+    moved_image_path: Path | None = None
+    moved_label_paths: tuple[Path, ...] = ()
+    rejected_dir: Path | None = None
 
 
 def _substitute_path_segment(path: Path, target_segment: str, replacement: str) -> list[Path]:
@@ -724,37 +729,149 @@ class WorkspaceService:
                 result.append(path)
         return result
 
+    def rejected_dir(self, record: ImageRecord | None = None) -> Path | None:
+        """Return the sibling 'rejected' directory next to the opened image directory."""
+        image_root = self.dataset.root_dir
+        if image_root is None:
+            if record is None:
+                return None
+            image_root = record.image_path.parent
+        resolved_root = Path(image_root).resolve()
+        return resolved_root.parent / DEFAULT_REJECTED_DIR_NAME
+
+    def _move_record_files_to_rejected(
+        self,
+        record: ImageRecord,
+        label_paths: list[Path],
+        base_rejected_dir: Path,
+    ) -> tuple[Path | None, tuple[Path, ...], Path]:
+        """Move `record`'s image and per-image label file(s) into `base_rejected_dir`."""
+        rel_parent = Path(".")
+        if self.dataset.root_dir is not None:
+            try:
+                rel_parent = record.image_path.resolve().parent.relative_to(
+                    Path(self.dataset.root_dir).resolve()
+                )
+            except ValueError:
+                rel_parent = Path(".")
+
+        target_dir = base_rejected_dir if rel_parent == Path(".") else (base_rejected_dir / rel_parent)
+        resolved_target_dir = target_dir.resolve()
+        if record.image_path.exists() and record.image_path.resolve().parent == resolved_target_dir:
+            raise ValueError(
+                f"Cannot move '{record.image_path.name}' because the current image folder "
+                f"is already '{target_dir}'."
+            )
+
+        img_exists = record.image_path.exists()
+        existing_labels = [p for p in label_paths if p.exists()]
+        if not img_exists and not existing_labels:
+            return None, (), target_dir
+
+        # Pick a collision-free suffix shared by the image and its paired label(s).
+        counter = 0
+        while True:
+            suffix_tag = "" if counter == 0 else f"_{counter}"
+            planned_img: Path | None = (
+                target_dir / f"{record.image_path.stem}{suffix_tag}{record.image_path.suffix}"
+                if img_exists
+                else None
+            )
+            planned_labels: list[tuple[Path, Path]] = []
+            for lbl_path in existing_labels:
+                if lbl_path.stem == record.image_path.stem:
+                    dst_lbl = target_dir / f"{record.image_path.stem}{suffix_tag}{lbl_path.suffix}"
+                else:
+                    dst_lbl = target_dir / f"{lbl_path.stem}{suffix_tag}{lbl_path.suffix}"
+                planned_labels.append((lbl_path, dst_lbl))
+
+            all_dests = ([planned_img] if planned_img is not None else []) + [
+                dst for _, dst in planned_labels
+            ]
+            if len({d.resolve() for d in all_dests}) == len(all_dests) and not any(
+                d.exists() for d in all_dests
+            ):
+                break
+            counter += 1
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        moved_pairs: list[tuple[Path, Path]] = []
+        moved_labels: list[Path] = []
+        moved_img: Path | None = None
+        try:
+            for src_lbl, dst_lbl in planned_labels:
+                shutil.move(str(src_lbl), str(dst_lbl))
+                moved_pairs.append((src_lbl, dst_lbl))
+                moved_labels.append(dst_lbl)
+
+            if planned_img is not None:
+                shutil.move(str(record.image_path), str(planned_img))
+                moved_pairs.append((record.image_path, planned_img))
+                moved_img = planned_img
+        except Exception:
+            for orig_src, moved_dst in reversed(moved_pairs):
+                if moved_dst.exists() and not orig_src.exists():
+                    try:
+                        shutil.move(str(moved_dst), str(orig_src))
+                    except OSError:
+                        pass
+            raise
+
+        return moved_img, tuple(moved_labels), target_dir
+
     def delete_image(
         self,
         index: int,
         *,
         delete_file: Callable[[Path], None] | None = None,
+        move_to_rejected: bool = True,
+        rejected_dir: Path | None = None,
     ) -> DeleteImageResult:
-        """Delete the image at `index` and its associated label(s) from disk and memory.
+        """Remove the image at `index` and its associated label(s) from the workspace.
 
-        - For per-image formats (YOLO, YOLO-Pose, Pascal VOC): deletes the image file and its
-          corresponding label file(s) without touching `classes.txt` or `data.yaml`.
-        - For dataset-level formats (COCO): deletes the image file, removes the image & its
-          annotations from the dataset, and re-saves the COCO `.json` file if it exists on disk.
+        By default (`move_to_rejected=True` and `delete_file=None`), moves the image file
+        and its per-image label file(s) into a sibling ``rejected`` folder next to the
+        opened image directory without touching ``classes.txt`` or ``data.yaml``.
+
+        - For per-image formats (YOLO, YOLO-Pose, Pascal VOC): moves/removes the image file
+          and its corresponding label file(s) without touching `classes.txt` or `data.yaml`.
+        - For dataset-level formats (COCO): moves/removes the image file, removes the image &
+          its annotations from the dataset, and re-saves the COCO `.json` file if it exists on disk.
         """
         if not (0 <= index < len(self.dataset.images)):
             raise IndexError(f"Image index out of range: {index}")
 
-        remover: Callable[[Path], None] = (
-            delete_file if delete_file is not None else (lambda p: p.unlink(missing_ok=True))
-        )
         record = self.dataset.images[index]
         fmt = self.active_format
 
+        label_candidates: list[Path] = (
+            self.label_files_for_record(record) if fmt.kind == "per_image" else []
+        )
+
         deleted_labels: list[Path] = []
-        if fmt.kind == "per_image":
-            for lbl_path in self.label_files_for_record(record):
+        moved_image_path: Path | None = None
+        moved_label_paths: tuple[Path, ...] = ()
+        used_rejected_dir: Path | None = None
+
+        if delete_file is not None or not move_to_rejected:
+            remover: Callable[[Path], None] = (
+                delete_file if delete_file is not None else (lambda p: p.unlink(missing_ok=True))
+            )
+            for lbl_path in label_candidates:
                 if lbl_path.exists():
                     remover(lbl_path)
                     deleted_labels.append(lbl_path)
-
-        if record.image_path.exists():
-            remover(record.image_path)
+            if record.image_path.exists():
+                remover(record.image_path)
+        else:
+            base_rejected = (
+                Path(rejected_dir) if rejected_dir is not None else self.rejected_dir(record)
+            )
+            assert base_rejected is not None
+            deleted_labels = [p for p in label_candidates if p.exists()]
+            moved_image_path, moved_label_paths, used_rejected_dir = (
+                self._move_record_files_to_rejected(record, label_candidates, base_rejected)
+            )
 
         # Remove from in-memory dataset and loaded cache.
         self._loaded_records.discard(record.image_path.resolve())
@@ -793,6 +910,9 @@ class WorkspaceService:
             image_path=record.image_path,
             deleted_label_paths=tuple(deleted_labels),
             updated_dataset_file=updated_dataset_file,
+            moved_image_path=moved_image_path,
+            moved_label_paths=moved_label_paths,
+            rejected_dir=used_rejected_dir,
         )
 
     def filtered_indices(

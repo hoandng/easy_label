@@ -169,7 +169,7 @@ def test_yolo_missing_classes_file_creates_placeholders_and_flags(tmp_path: Path
 
 
 def test_delete_image_removes_per_image_label_but_keeps_classes_and_yaml(tmp_path: Path) -> None:
-    """Deleting an image in YOLO/YOLO-Pose removes its .txt label while preserving classes.txt/data.yaml."""
+    """Deleting an image in YOLO/YOLO-Pose moves image + .txt to sibling 'rejected' folder."""
     img_dir = tmp_path / "images"
     lbl_dir = tmp_path / "labels"
     img_dir.mkdir()
@@ -193,11 +193,19 @@ def test_delete_image_removes_per_image_label_but_keeps_classes_and_yaml(tmp_pat
     assert (lbl_dir / "classes.txt").is_file()
     assert (lbl_dir / "data.yaml").is_file()
 
+    expected_rejected = (tmp_path / "rejected").resolve()
     res = ws.delete_image(0)
     assert res.image_path == img1
     assert not img1.exists()
     assert not (lbl_dir / "img_1.txt").exists()
     assert len(res.deleted_label_paths) == 1
+    assert res.rejected_dir == expected_rejected
+    assert res.moved_image_path == expected_rejected / "img_1.png"
+    assert res.moved_label_paths == (expected_rejected / "img_1.txt",)
+    assert (expected_rejected / "img_1.png").is_file()
+    assert (expected_rejected / "img_1.txt").is_file()
+    assert not (expected_rejected / "classes.txt").exists()
+    assert not (expected_rejected / "data.yaml").exists()
     # Sibling image & shared metadata files remain intact
     assert img2.is_file()
     assert (lbl_dir / "img_2.txt").is_file()
@@ -208,7 +216,7 @@ def test_delete_image_removes_per_image_label_but_keeps_classes_and_yaml(tmp_pat
 
 
 def test_delete_image_updates_coco_json_dataset(tmp_path: Path) -> None:
-    """Deleting an image in COCO removes its file and strips its image/annotations from JSON."""
+    """Deleting an image in COCO moves its image to sibling 'rejected' and updates JSON."""
     img_dir = tmp_path / "coco_imgs"
     img_dir.mkdir()
     img1 = img_dir / "a.png"
@@ -225,8 +233,11 @@ def test_delete_image_updates_coco_json_dataset(tmp_path: Path) -> None:
         rec.add_annotation(BBoxAnnotation(class_id=cls.id, geometry=BBox2D(5.0, 5.0, 50.0, 50.0)))
     ws.save_all()
 
+    expected_rejected = (tmp_path / "rejected").resolve()
     res = ws.delete_image(0)
     assert not img1.exists()
+    assert (expected_rejected / "a.png").is_file()
+    assert res.moved_image_path == expected_rejected / "a.png"
     assert img2.is_file()
     assert res.updated_dataset_file == coco_file
 
@@ -234,3 +245,60 @@ def test_delete_image_updates_coco_json_dataset(tmp_path: Path) -> None:
     ws_check.open_folder(img_dir, label_target=coco_file, format_name="coco")
     assert [r.filename for r in ws_check.dataset.images] == ["b.png"]
     assert len(ws_check.dataset.images[0].annotations) == 1
+
+
+def test_delete_image_avoids_overwrite_and_keeps_label_pair_in_rejected(tmp_path: Path) -> None:
+    """If a file already exists in 'rejected', image & label share a collision-free suffix."""
+    img_dir = tmp_path / "images"
+    lbl_dir = tmp_path / "labels"
+    rejected_dir = tmp_path / "rejected"
+    img_dir.mkdir()
+    lbl_dir.mkdir()
+    rejected_dir.mkdir()
+
+    # Pre-existing rejected files with the same name
+    old_img = rejected_dir / "dup.png"
+    old_lbl = rejected_dir / "dup.txt"
+    Image.new("RGB", (10, 10), color=(255, 0, 0)).save(old_img)
+    old_lbl.write_text("old-label\n", encoding="utf-8")
+
+    # New image & label in active workspace
+    new_img = img_dir / "dup.png"
+    new_lbl = lbl_dir / "dup.txt"
+    Image.new("RGB", (200, 100), color=(0, 255, 0)).save(new_img)
+    new_lbl.write_text("0 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+
+    ws = WorkspaceService()
+    ws.open_folder(img_dir, label_target=lbl_dir, format_name="yolo")
+    res = ws.delete_image(0)
+
+    assert not new_img.exists()
+    assert not new_lbl.exists()
+    assert old_lbl.read_text(encoding="utf-8") == "old-label\n"
+    assert res.moved_image_path == rejected_dir.resolve() / "dup_1.png"
+    assert res.moved_label_paths == (rejected_dir.resolve() / "dup_1.txt",)
+    assert (rejected_dir / "dup_1.png").is_file()
+    assert (rejected_dir / "dup_1.txt").read_text(encoding="utf-8") == "0 0.5 0.5 0.5 0.5\n"
+
+
+def test_delete_image_from_rejected_folder_raises(tmp_path: Path) -> None:
+    """Deleting when the opened folder itself is 'rejected' fails safely without losing files."""
+    rejected_dir = tmp_path / "rejected"
+    rejected_dir.mkdir()
+    img = rejected_dir / "a.png"
+    lbl = rejected_dir / "a.txt"
+    Image.new("RGB", (100, 100)).save(img)
+    lbl.write_text("0 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+
+    ws = WorkspaceService()
+    ws.open_folder(rejected_dir, label_target=rejected_dir, format_name="yolo")
+    try:
+        ws.delete_image(0)
+        raised = False
+    except ValueError:
+        raised = True
+
+    assert raised is True
+    assert img.is_file()
+    assert lbl.is_file()
+    assert len(ws.dataset.images) == 1

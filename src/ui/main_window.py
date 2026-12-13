@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import QFile, Qt
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
@@ -203,7 +203,7 @@ class MainWindow(QMainWindow):
         self.delete_image_act = QAction("Delete Image && Label...", self)
         self.delete_image_act.setShortcut(QKeySequence(sc.delete_image))
         self.delete_image_act.setToolTip(
-            f"Delete the current image and its associated label(s) ({sc.delete_image})"
+            f"Move the current image and its label(s) to the 'rejected' folder ({sc.delete_image})"
         )
         self.delete_image_act.triggered.connect(self.delete_current_image)
 
@@ -910,9 +910,8 @@ class MainWindow(QMainWindow):
         index: int,
         *,
         confirm: bool = True,
-        use_trash: bool = True,
     ) -> bool:
-        """Delete the image at `index` along with its label file(s) or COCO annotations."""
+        """Move the image at `index` and its label file(s) to the sibling 'rejected' folder."""
         images = self.workspace.dataset.images
         if not (0 <= index < len(images)):
             return False
@@ -920,6 +919,7 @@ class MainWindow(QMainWindow):
         record = images[index]
         fmt = self.workspace.active_format
         label_files = self.workspace.label_files_for_record(record)
+        rejected_dir = self.workspace.rejected_dir(record)
 
         if confirm:
             lines = [f"Image: {record.filename}"]
@@ -936,8 +936,10 @@ class MainWindow(QMainWindow):
             else:
                 lines.append("Label file: (none on disk)")
 
-            action_hint = "Move to Recycle Bin / delete" if use_trash else "Permanently delete"
-            message = f"{action_hint} this image and its label?\n\n" + "\n".join(lines)
+            if rejected_dir is not None:
+                lines.append(f"Destination: {rejected_dir}")
+
+            message = "Move this image and its label to the 'rejected' folder?\n\n" + "\n".join(lines)
             ans = QMessageBox.warning(
                 self,
                 "Delete Image & Label",
@@ -948,19 +950,18 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 return False
 
-        def _remove_path(path: Path) -> None:
-            if use_trash and QFile.moveToTrash(str(path)):
-                return
-            path.unlink(missing_ok=True)
-
         # If deleting a non-current image, keep any edits on the active image untouched;
         # if deleting the current image, skip auto-saving it before removal.
         deleting_current = index == self.workspace.current_index
 
         try:
-            result = self.workspace.delete_image(index, delete_file=_remove_path)
+            result = self.workspace.delete_image(index)
         except Exception as exc:
-            QMessageBox.warning(self, "Delete Error", f"Failed to delete {record.filename}:\n{exc}")
+            QMessageBox.warning(
+                self,
+                "Delete Error",
+                f"Failed to move {record.filename} to 'rejected':\n{exc}",
+            )
             return False
 
         self.file_panel.set_records(self.workspace.dataset.images, self.workspace.current_index)
@@ -984,13 +985,16 @@ class MainWindow(QMainWindow):
                     f"[{self.workspace.current_index + 1}/{len(self.workspace.dataset.images)}]"
                 )
 
-        if result.deleted_label_paths:
-            lbl_info = f" + {len(result.deleted_label_paths)} label file(s)"
+        if result.moved_label_paths:
+            lbl_info = f" + {len(result.moved_label_paths)} label file(s)"
         elif result.updated_dataset_file is not None:
             lbl_info = f" + updated {result.updated_dataset_file.name}"
         else:
             lbl_info = ""
-        self.status_message_lbl.setText(f"Deleted {result.image_path.name}{lbl_info}")
+        dest_name = result.rejected_dir.name if result.rejected_dir is not None else "rejected"
+        self.status_message_lbl.setText(
+            f"Moved {result.image_path.name}{lbl_info} to '{dest_name}'"
+        )
         return True
 
     def save_all_images(self) -> None:

@@ -443,27 +443,42 @@ def test_mainwindow_delete_image_and_label_with_confirmation(
     assert len(window.workspace.dataset.images) == 2
     assert window.file_panel.list_widget.count() == 2
 
-    # 1. Cancel confirmation -> nothing deleted
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.No)
-    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is False
-    assert img1.is_file() and lbl1.is_file()
+    rejected_dir = tmp_path / "rejected"
 
-    # 2. Confirm deletion of pic_1 -> deletes pic_1.png + pic_1.txt, loads pic_2.png
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.Yes)
-    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is True
+    # 1. Cancel confirmation -> nothing moved
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.No)
+    assert window.delete_image_at_index(0, confirm=True) is False
+    assert img1.is_file() and lbl1.is_file()
+    assert not rejected_dir.exists()
+
+    # 2. Confirm deletion of pic_1 -> moves pic_1.png + pic_1.txt to sibling 'rejected', loads pic_2.png
+    captured_messages: list[str] = []
+
+    def _confirm_yes(parent, title, text, *args, **kwargs):
+        captured_messages.append(text)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "warning", _confirm_yes)
+    assert window.delete_image_at_index(0, confirm=True) is True
+    assert captured_messages and "rejected" in captured_messages[0].lower()
     assert not img1.exists()
     assert not lbl1.exists()
+    assert (rejected_dir / "pic_1.png").is_file()
+    assert (rejected_dir / "pic_1.txt").is_file()
     assert (img_dir / "classes.txt").is_file()
+    assert not (rejected_dir / "classes.txt").exists()
     assert len(window.workspace.dataset.images) == 1
     assert window.workspace.current_record is not None
     assert window.workspace.current_record.filename == "pic_2.png"
     assert window.file_panel.list_widget.count() == 1
     assert len(window.scene.all_items()) == 1
 
-    # 3. Delete last remaining image -> clears canvas cleanly
-    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is True
+    # 3. Delete last remaining image -> moves pic_2 to 'rejected' and clears canvas cleanly
+    assert window.delete_image_at_index(0, confirm=True) is True
     assert not img2.exists()
     assert not lbl2.exists()
+    assert (rejected_dir / "pic_2.png").is_file()
+    assert (rejected_dir / "pic_2.txt").is_file()
     assert len(window.workspace.dataset.images) == 0
     assert window.scene.image_width == 0
     assert len(window.scene.all_items()) == 0

@@ -68,7 +68,7 @@ class FileListPanel(QWidget):
         # Delete image & label button
         self.delete_image_btn = QPushButton("Delete Image & Label")
         self.delete_image_btn.setToolTip(
-            "Delete selected image and its label file (Ctrl+Shift+Delete)"
+            "Move selected image and its label file to the 'rejected' folder (Q)"
         )
         self.delete_image_btn.clicked.connect(self._on_delete_clicked)
         layout.addWidget(self.delete_image_btn)
