@@ -415,3 +415,56 @@ def test_attach_keypoints_to_selected_bbox(qtbot, tmp_path: Path) -> None:
 
     assert len(rec.annotations) == 1
     assert sum(1 for kp in rec.annotations[0].keypoints if kp.is_labeled) == 2
+
+
+def test_mainwindow_delete_image_and_label_with_confirmation(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    from PyQt6.QtWidgets import QMessageBox
+
+    img_dir = tmp_path / "del_test"
+    img_dir.mkdir()
+    img1 = img_dir / "pic_1.png"
+    img2 = img_dir / "pic_2.png"
+    Image.new("RGB", (320, 240)).save(img1)
+    Image.new("RGB", (320, 240)).save(img2)
+
+    lbl1 = img_dir / "pic_1.txt"
+    lbl2 = img_dir / "pic_2.txt"
+    lbl1.write_text("0 0.5 0.5 0.4 0.4\n", encoding="utf-8")
+    lbl2.write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+    (img_dir / "classes.txt").write_text("card\n", encoding="utf-8")
+
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_image_folder(img_dir)
+
+    assert len(window.workspace.dataset.images) == 2
+    assert window.file_panel.list_widget.count() == 2
+
+    # 1. Cancel confirmation -> nothing deleted
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.No)
+    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is False
+    assert img1.is_file() and lbl1.is_file()
+
+    # 2. Confirm deletion of pic_1 -> deletes pic_1.png + pic_1.txt, loads pic_2.png
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is True
+    assert not img1.exists()
+    assert not lbl1.exists()
+    assert (img_dir / "classes.txt").is_file()
+    assert len(window.workspace.dataset.images) == 1
+    assert window.workspace.current_record is not None
+    assert window.workspace.current_record.filename == "pic_2.png"
+    assert window.file_panel.list_widget.count() == 1
+    assert len(window.scene.all_items()) == 1
+
+    # 3. Delete last remaining image -> clears canvas cleanly
+    assert window.delete_image_at_index(0, confirm=True, use_trash=False) is True
+    assert not img2.exists()
+    assert not lbl2.exists()
+    assert len(window.workspace.dataset.images) == 0
+    assert window.scene.image_width == 0
+    assert len(window.scene.all_items()) == 0
+    assert window.status_image_lbl.text() == "0 images"

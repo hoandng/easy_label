@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -10,6 +10,8 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -22,6 +24,7 @@ class FileListPanel(QWidget):
     """Dock widget displaying dataset images with live search and labeled-status filtering."""
 
     image_selected = pyqtSignal(int)  # index in dataset.images
+    image_delete_requested = pyqtSignal(int)  # index in dataset.images
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -58,7 +61,17 @@ class FileListPanel(QWidget):
         # Image list
         self.list_widget = QListWidget()
         self.list_widget.currentItemChanged.connect(self._on_current_item_changed)
+        self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._on_context_menu)
         layout.addWidget(self.list_widget, 1)
+
+        # Delete image & label button
+        self.delete_image_btn = QPushButton("Delete Image & Label")
+        self.delete_image_btn.setToolTip(
+            "Delete selected image and its label file (Ctrl+Shift+Delete)"
+        )
+        self.delete_image_btn.clicked.connect(self._on_delete_clicked)
+        layout.addWidget(self.delete_image_btn)
 
     @property
     def filter_mode(self) -> FilterMode:
@@ -144,3 +157,20 @@ class FileListPanel(QWidget):
         if idx != self._current_dataset_index:
             self._current_dataset_index = idx
             self.image_selected.emit(idx)
+
+    def _on_delete_clicked(self) -> None:
+        item = self.list_widget.currentItem()
+        if item is not None:
+            idx = int(item.data(Qt.ItemDataRole.UserRole))
+            self.image_delete_requested.emit(idx)
+
+    def _on_context_menu(self, pos: QPoint) -> None:
+        item = self.list_widget.itemAt(pos)
+        if item is None:
+            return
+        idx = int(item.data(Qt.ItemDataRole.UserRole))
+        menu = QMenu(self)
+        delete_act = menu.addAction("Delete Image && Label...")
+        chosen = menu.exec(self.list_widget.mapToGlobal(pos))
+        if chosen == delete_act:
+            self.image_delete_requested.emit(idx)

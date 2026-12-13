@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QFile, Qt
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
@@ -200,6 +200,13 @@ class MainWindow(QMainWindow):
         self.export_act.setShortcut(QKeySequence(sc.export_dataset))
         self.export_act.triggered.connect(self.open_export_dialog)
 
+        self.delete_image_act = QAction("Delete Image && Label...", self)
+        self.delete_image_act.setShortcut(QKeySequence(sc.delete_image))
+        self.delete_image_act.setToolTip(
+            f"Delete the current image and its associated label(s) ({sc.delete_image})"
+        )
+        self.delete_image_act.triggered.connect(self.delete_current_image)
+
         self.settings_act = QAction("Preferences...", self)
         self.settings_act.triggered.connect(self.open_settings_dialog)
 
@@ -383,6 +390,8 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.save_all_act)
         file_menu.addAction(self.export_act)
         file_menu.addSeparator()
+        file_menu.addAction(self.delete_image_act)
+        file_menu.addSeparator()
         file_menu.addAction(self.auto_save_act)
         file_menu.addAction(self.settings_act)
         file_menu.addSeparator()
@@ -522,6 +531,7 @@ class MainWindow(QMainWindow):
 
         # Panel signals
         self.file_panel.image_selected.connect(self.load_image_at_index)
+        self.file_panel.image_delete_requested.connect(self.delete_image_at_index)
 
         self.label_panel.annotation_selected.connect(self._on_selection_changed)
         self.label_panel.annotation_visibility_toggled.connect(self._on_annotation_visibility_toggled)
@@ -889,6 +899,99 @@ class MainWindow(QMainWindow):
             self.status_message_lbl.setText(f"Saved: {out_path.name}")
         except Exception as exc:
             QMessageBox.warning(self, "Save Error", f"Failed to save annotations:\n{exc}")
+
+    def delete_current_image(self) -> None:
+        """Delete the currently displayed image and its label(s)."""
+        if 0 <= self.workspace.current_index < len(self.workspace.dataset.images):
+            self.delete_image_at_index(self.workspace.current_index)
+
+    def delete_image_at_index(
+        self,
+        index: int,
+        *,
+        confirm: bool = True,
+        use_trash: bool = True,
+    ) -> bool:
+        """Delete the image at `index` along with its label file(s) or COCO annotations."""
+        images = self.workspace.dataset.images
+        if not (0 <= index < len(images)):
+            return False
+
+        record = images[index]
+        fmt = self.workspace.active_format
+        label_files = self.workspace.label_files_for_record(record)
+
+        if confirm:
+            lines = [f"Image: {record.filename}"]
+            if fmt.kind == "dataset":
+                if self.workspace.label_target is not None and self.workspace.label_target.is_file():
+                    lines.append(
+                        f"Labels: remove annotations from {self.workspace.label_target.name}"
+                    )
+                else:
+                    lines.append("Labels: remove in-memory annotations")
+            elif label_files:
+                names = ", ".join(p.name for p in label_files)
+                lines.append(f"Label file(s): {names}")
+            else:
+                lines.append("Label file: (none on disk)")
+
+            action_hint = "Move to Recycle Bin / delete" if use_trash else "Permanently delete"
+            message = f"{action_hint} this image and its label?\n\n" + "\n".join(lines)
+            ans = QMessageBox.warning(
+                self,
+                "Delete Image & Label",
+                message,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+
+        def _remove_path(path: Path) -> None:
+            if use_trash and QFile.moveToTrash(str(path)):
+                return
+            path.unlink(missing_ok=True)
+
+        # If deleting a non-current image, keep any edits on the active image untouched;
+        # if deleting the current image, skip auto-saving it before removal.
+        deleting_current = index == self.workspace.current_index
+
+        try:
+            result = self.workspace.delete_image(index, delete_file=_remove_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete Error", f"Failed to delete {record.filename}:\n{exc}")
+            return False
+
+        self.file_panel.set_records(self.workspace.dataset.images, self.workspace.current_index)
+
+        if not self.workspace.dataset.images:
+            self.undo_stack.clear()
+            self.scene.clear_image()
+            self.exif_banner.hide()
+            self._sync_all(None)
+            self.status_image_lbl.setText("0 images")
+        elif deleting_current:
+            # Force reload of the newly selected image at `self.workspace.current_index`.
+            target_idx = self.workspace.current_index
+            self.workspace.current_index = -1
+            self.load_image_at_index(target_idx)
+        else:
+            rec = self.workspace.current_record
+            if rec is not None:
+                self.status_image_lbl.setText(
+                    f"{rec.filename}  ({rec.width}×{rec.height})  "
+                    f"[{self.workspace.current_index + 1}/{len(self.workspace.dataset.images)}]"
+                )
+
+        if result.deleted_label_paths:
+            lbl_info = f" + {len(result.deleted_label_paths)} label file(s)"
+        elif result.updated_dataset_file is not None:
+            lbl_info = f" + updated {result.updated_dataset_file.name}"
+        else:
+            lbl_info = ""
+        self.status_message_lbl.setText(f"Deleted {result.image_path.name}{lbl_info}")
+        return True
 
     def save_all_images(self) -> None:
         try:

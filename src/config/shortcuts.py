@@ -14,6 +14,7 @@ class ShortcutMap:
     change_label_dir: str = "Ctrl+R"
     save: str = "Ctrl+S"
     export_dataset: str = "Ctrl+E"
+    delete_image: str = "Ctrl+Shift+Delete"
     prev_image: str = "A"
     next_image: str = "D"
 

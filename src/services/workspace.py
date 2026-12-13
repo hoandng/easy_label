@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -41,6 +42,15 @@ class DiscoveredLabelSource:
     label_target: Path
     matched_count: int
     classes_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class DeleteImageResult:
+    """Summary of files removed or updated when deleting an image from the workspace."""
+
+    image_path: Path
+    deleted_label_paths: tuple[Path, ...]
+    updated_dataset_file: Path | None = None
 
 
 def _substitute_path_segment(path: Path, target_segment: str, replacement: str) -> list[Path]:
@@ -685,6 +695,105 @@ class WorkspaceService:
             if rec.dirty or rec.annotations or self.export_options.save_empty_files:
                 saved.append(self.save_record(rec))
         return saved
+
+    def label_files_for_record(self, record: ImageRecord) -> list[Path]:
+        """Return existing per-image label file(s) associated with `record` on disk."""
+        fmt = self.active_format
+        if fmt.kind == "dataset":
+            return []
+
+        candidates: list[Path] = []
+        if record.label_path is not None and record.label_path.is_file():
+            candidates.append(record.label_path)
+
+        label_dir = self._resolve_per_image_label_dir()
+        if label_dir is not None and label_dir.is_dir():
+            expected = fmt.label_path_for(record.image_path, label_dir)
+            if expected.is_file():
+                candidates.append(expected)
+
+        # Deduplicate while preserving order and never touching shared class/dataset metadata files.
+        seen: set[Path] = set()
+        result: list[Path] = []
+        for path in candidates:
+            if path.name.lower() in _IGNORED_YOLO_TXT_NAMES or path.suffix.lower() in (".yaml", ".yml"):
+                continue
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                result.append(path)
+        return result
+
+    def delete_image(
+        self,
+        index: int,
+        *,
+        delete_file: Callable[[Path], None] | None = None,
+    ) -> DeleteImageResult:
+        """Delete the image at `index` and its associated label(s) from disk and memory.
+
+        - For per-image formats (YOLO, YOLO-Pose, Pascal VOC): deletes the image file and its
+          corresponding label file(s) without touching `classes.txt` or `data.yaml`.
+        - For dataset-level formats (COCO): deletes the image file, removes the image & its
+          annotations from the dataset, and re-saves the COCO `.json` file if it exists on disk.
+        """
+        if not (0 <= index < len(self.dataset.images)):
+            raise IndexError(f"Image index out of range: {index}")
+
+        remover: Callable[[Path], None] = (
+            delete_file if delete_file is not None else (lambda p: p.unlink(missing_ok=True))
+        )
+        record = self.dataset.images[index]
+        fmt = self.active_format
+
+        deleted_labels: list[Path] = []
+        if fmt.kind == "per_image":
+            for lbl_path in self.label_files_for_record(record):
+                if lbl_path.exists():
+                    remover(lbl_path)
+                    deleted_labels.append(lbl_path)
+
+        if record.image_path.exists():
+            remover(record.image_path)
+
+        # Remove from in-memory dataset and loaded cache.
+        self._loaded_records.discard(record.image_path.resolve())
+        self.dataset.images.pop(index)
+
+        # Update current_index cleanly.
+        if not self.dataset.images:
+            self.current_index = -1
+        elif self.current_index > index:
+            self.current_index -= 1
+        elif self.current_index >= len(self.dataset.images):
+            self.current_index = len(self.dataset.images) - 1
+
+        # For dataset-level formats (COCO), update the dataset JSON on disk so deleted image
+        # annotations are removed too.
+        updated_dataset_file: Path | None = None
+        if fmt.kind == "dataset" and self.label_target is not None:
+            json_path = (
+                self.label_target
+                if self.label_target.suffix.lower() == fmt.file_extension
+                else self.label_target / f"annotations{fmt.file_extension}"
+            )
+            if json_path.is_file():
+                for rec in self.dataset.images:
+                    self.ensure_record_metadata(rec)
+                updated_dataset_file = fmt.save_dataset(
+                    self.dataset,
+                    json_path,
+                    options=self.export_options,
+                )
+                for rec in self.dataset.images:
+                    rec.label_path = updated_dataset_file
+                    rec.dirty = False
+
+        return DeleteImageResult(
+            image_path=record.image_path,
+            deleted_label_paths=tuple(deleted_labels),
+            updated_dataset_file=updated_dataset_file,
+        )
 
     def filtered_indices(
         self,

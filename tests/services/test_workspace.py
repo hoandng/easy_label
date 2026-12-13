@@ -166,3 +166,71 @@ def test_yolo_missing_classes_file_creates_placeholders_and_flags(tmp_path: Path
     assert ws.missing_classes_file is True
     assert len(ws.dataset.images[0].annotations) == 1
     assert ws.dataset.classes.names() == ["class_0", "class_1"]
+
+
+def test_delete_image_removes_per_image_label_but_keeps_classes_and_yaml(tmp_path: Path) -> None:
+    """Deleting an image in YOLO/YOLO-Pose removes its .txt label while preserving classes.txt/data.yaml."""
+    img_dir = tmp_path / "images"
+    lbl_dir = tmp_path / "labels"
+    img_dir.mkdir()
+    lbl_dir.mkdir()
+
+    img1 = img_dir / "img_1.png"
+    img2 = img_dir / "img_2.png"
+    Image.new("RGB", (200, 100)).save(img1)
+    Image.new("RGB", (200, 100)).save(img2)
+
+    ws = WorkspaceService()
+    ws.open_folder(img_dir, label_target=lbl_dir, format_name="yolo_pose")
+    cls = ws.dataset.classes.add("cccd")
+    for rec in ws.dataset.images:
+        ws.ensure_record_loaded(rec)
+        rec.add_annotation(BBoxAnnotation(class_id=cls.id, geometry=BBox2D(10.0, 10.0, 100.0, 80.0)))
+        ws.save_record(rec)
+
+    assert (lbl_dir / "img_1.txt").is_file()
+    assert (lbl_dir / "img_2.txt").is_file()
+    assert (lbl_dir / "classes.txt").is_file()
+    assert (lbl_dir / "data.yaml").is_file()
+
+    res = ws.delete_image(0)
+    assert res.image_path == img1
+    assert not img1.exists()
+    assert not (lbl_dir / "img_1.txt").exists()
+    assert len(res.deleted_label_paths) == 1
+    # Sibling image & shared metadata files remain intact
+    assert img2.is_file()
+    assert (lbl_dir / "img_2.txt").is_file()
+    assert (lbl_dir / "classes.txt").is_file()
+    assert (lbl_dir / "data.yaml").is_file()
+    assert len(ws.dataset.images) == 1
+    assert ws.current_index == 0
+
+
+def test_delete_image_updates_coco_json_dataset(tmp_path: Path) -> None:
+    """Deleting an image in COCO removes its file and strips its image/annotations from JSON."""
+    img_dir = tmp_path / "coco_imgs"
+    img_dir.mkdir()
+    img1 = img_dir / "a.png"
+    img2 = img_dir / "b.png"
+    Image.new("RGB", (300, 200)).save(img1)
+    Image.new("RGB", (300, 200)).save(img2)
+
+    coco_file = tmp_path / "annotations.json"
+    ws = WorkspaceService()
+    ws.open_folder(img_dir, label_target=coco_file, format_name="coco")
+    cls = ws.dataset.classes.add("item")
+    for rec in ws.dataset.images:
+        ws.ensure_record_loaded(rec)
+        rec.add_annotation(BBoxAnnotation(class_id=cls.id, geometry=BBox2D(5.0, 5.0, 50.0, 50.0)))
+    ws.save_all()
+
+    res = ws.delete_image(0)
+    assert not img1.exists()
+    assert img2.is_file()
+    assert res.updated_dataset_file == coco_file
+
+    ws_check = WorkspaceService()
+    ws_check.open_folder(img_dir, label_target=coco_file, format_name="coco")
+    assert [r.filename for r in ws_check.dataset.images] == ["b.png"]
+    assert len(ws_check.dataset.images[0].annotations) == 1

@@ -15,6 +15,7 @@ from src.services.image_loader import (
     scan_image_folder,
 )
 from src.services.workspace import (
+    DeleteImageResult,
     DiscoveredLabelSource,
     FilterMode,
     WorkspaceService,
@@ -24,6 +25,7 @@ from src.services.workspace import (
 __all__ = [
     "ConversionResult",
     "ConverterService",
+    "DeleteImageResult",
     "DiscoveredLabelSource",
     "EXIF_ORIENTATION_LABELS",
     "EXIF_ORIENTATION_TAG",
