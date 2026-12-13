@@ -41,6 +41,13 @@ class AnnotationScene(QGraphicsScene):
     def selected_id(self) -> str | None:
         return self._selected_id
 
+    @property
+    def image_rect(self) -> QRectF:
+        """Exact image extent `[0, W] x [0, H]` in float64 image pixel coordinates."""
+        if self.image_width <= 0 or self.image_height <= 0:
+            return QRectF()
+        return QRectF(0.0, 0.0, float(self.image_width), float(self.image_height))
+
     def set_image(self, pixmap: QPixmap) -> None:
         """Replace background image and clear existing annotation items."""
         self.clear_annotations()

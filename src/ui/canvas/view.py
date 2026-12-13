@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QResizeEvent, QTransform, QWheelEvent
 from PyQt6.QtWidgets import QFrame, QGraphicsView
 
 from src.core.geometry import BBox2D
@@ -20,6 +20,8 @@ from src.ui.canvas.tools.select_tool import SelectTool
 
 MIN_ZOOM = 0.05
 MAX_ZOOM = 64.0
+OVERSCROLL_VIEWPORT_RATIO = 0.85
+FIT_VIEW_MARGIN_PX = 16.0
 
 
 class AnnotationView(QGraphicsView):
@@ -50,10 +52,11 @@ class AnnotationView(QGraphicsView):
         self.viewport().setMouseTracking(True)
         self.setRenderHints(QPainter.RenderHint.Antialiasing)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setBackgroundBrush(QColor("#14161A"))
+        self.annotation_scene.sceneRectChanged.connect(self._on_scene_rect_changed)
 
         # Precision settings
         self.snap_to_pixel: bool = False
@@ -105,34 +108,130 @@ class AnnotationView(QGraphicsView):
     def set_canvas_background(self, color: str) -> None:
         self.setBackgroundBrush(QColor(color))
 
-    def set_zoom(self, target_zoom: float) -> None:
-        clamped = min(max(float(target_zoom), MIN_ZOOM), MAX_ZOOM)
+    def _on_scene_rect_changed(self, _rect: QRectF) -> None:
+        self._update_scene_padding()
+
+    def _update_scene_padding(self) -> None:
+        """Pad the view's scrollable rect around `image_rect` so any edge can be centered & zoomed freely."""
+        img_rect = self.annotation_scene.image_rect
+        if img_rect.isEmpty():
+            self.setSceneRect(QRectF())
+            return
+
+        zoom = max(self.zoom_factor, MIN_ZOOM)
+        vp_w = max(1.0, float(self.viewport().width()))
+        vp_h = max(1.0, float(self.viewport().height()))
+        pad_x = (vp_w * OVERSCROLL_VIEWPORT_RATIO) / zoom
+        pad_y = (vp_h * OVERSCROLL_VIEWPORT_RATIO) / zoom
+        self.setSceneRect(img_rect.adjusted(-pad_x, -pad_y, pad_x, pad_y))
+
+    def _viewport_center_in_scene(self) -> QPointF:
+        vp_rect = self.viewport().rect()
+        vp_center = QPointF(vp_rect.width() * 0.5, vp_rect.height() * 0.5)
+        inv, ok = self.viewportTransform().inverted()
+        if ok:
+            return inv.map(vp_center)
+        return self.annotation_scene.image_rect.center()
+
+    def _apply_zoom(
+        self,
+        target_zoom: float,
+        *,
+        anchor_vp_pos: QPointF | None = None,
+    ) -> None:
         cur = self.zoom_factor
         if cur <= 0.0:
             return
-        factor = clamped / cur
-        self.scale(factor, factor)
+        new_zoom = min(max(float(target_zoom), MIN_ZOOM), MAX_ZOOM)
+        if abs(new_zoom - cur) < 1e-12:
+            return
+
+        vp_w = float(self.viewport().width())
+        vp_h = float(self.viewport().height())
+        vp_center = QPointF(vp_w * 0.5, vp_h * 0.5)
+        anchor_vp = anchor_vp_pos if anchor_vp_pos is not None else vp_center
+
+        inv, ok = self.viewportTransform().inverted()
+        anchor_scene = inv.map(anchor_vp) if ok else self.annotation_scene.image_rect.center()
+
+        self.setTransform(QTransform.fromScale(new_zoom, new_zoom))
+        self._update_scene_padding()
+
+        if not self.annotation_scene.image_rect.isEmpty():
+            vp_w = float(self.viewport().width())
+            vp_h = float(self.viewport().height())
+            vp_center = QPointF(vp_w * 0.5, vp_h * 0.5)
+            target_center = QPointF(
+                anchor_scene.x() + (vp_center.x() - anchor_vp.x()) / new_zoom,
+                anchor_scene.y() + (vp_center.y() - anchor_vp.y()) / new_zoom,
+            )
+            self.centerOn(target_center)
+
+        if anchor_vp_pos is not None:
+            inv_after, ok_after = self.viewportTransform().inverted()
+            if ok_after:
+                self._update_cursor_tracking(anchor_vp_pos, inv_after.map(anchor_vp_pos))
+
         self.zoom_changed.emit(self.zoom_factor)
         self.viewport().update()
 
+    def set_zoom(self, target_zoom: float, *, anchor_vp_pos: QPointF | None = None) -> None:
+        self._apply_zoom(target_zoom, anchor_vp_pos=anchor_vp_pos)
+
     def zoom_in(self) -> None:
-        self.set_zoom(self.zoom_factor * 1.25)
+        self._apply_zoom(self.zoom_factor * 1.25, anchor_vp_pos=self._cursor_viewport_pos)
 
     def zoom_out(self) -> None:
-        self.set_zoom(self.zoom_factor / 1.25)
+        self._apply_zoom(self.zoom_factor / 1.25, anchor_vp_pos=self._cursor_viewport_pos)
 
     def zoom_actual(self) -> None:
+        img_rect = self.annotation_scene.image_rect
         self.resetTransform()
+        self._update_scene_padding()
+        if not img_rect.isEmpty():
+            self.centerOn(img_rect.center())
         self.zoom_changed.emit(self.zoom_factor)
         self.viewport().update()
 
     def fit_to_view(self) -> None:
-        rect = self.annotation_scene.sceneRect()
-        if rect.isEmpty():
+        img_rect = self.annotation_scene.image_rect
+        if img_rect.isEmpty():
             return
-        self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        vp_w = float(self.viewport().width())
+        vp_h = float(self.viewport().height())
+        if vp_w <= 1.0 or vp_h <= 1.0:
+            self.fitInView(img_rect, Qt.AspectRatioMode.KeepAspectRatio)
+            self._update_scene_padding()
+            self.centerOn(img_rect.center())
+            self.zoom_changed.emit(self.zoom_factor)
+            self.viewport().update()
+            return
+
+        margin = (
+            FIT_VIEW_MARGIN_PX
+            if (vp_w > 4.0 * FIT_VIEW_MARGIN_PX and vp_h > 4.0 * FIT_VIEW_MARGIN_PX)
+            else 0.0
+        )
+        avail_w = max(1.0, vp_w - 2.0 * margin)
+        avail_h = max(1.0, vp_h - 2.0 * margin)
+        scale = min(avail_w / img_rect.width(), avail_h / img_rect.height())
+        scale = min(max(scale, MIN_ZOOM), MAX_ZOOM)
+
+        self.setTransform(QTransform.fromScale(scale, scale))
+        self._update_scene_padding()
+        self.centerOn(img_rect.center())
         self.zoom_changed.emit(self.zoom_factor)
         self.viewport().update()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:
+        center_before: QPointF | None = None
+        if not self.annotation_scene.image_rect.isEmpty():
+            center_before = self._viewport_center_in_scene()
+        super().resizeEvent(event)
+        if not self.annotation_scene.image_rect.isEmpty():
+            self._update_scene_padding()
+            if center_before is not None:
+                self.centerOn(center_before)
 
     def wheelEvent(self, event: QWheelEvent | None) -> None:
         if event is None:
@@ -140,12 +239,9 @@ class AnnotationView(QGraphicsView):
         delta = event.angleDelta().y()
         if delta == 0:
             return
-        step = 1.15 if delta > 0 else (1.0 / 1.15)
-        new_zoom = min(max(self.zoom_factor * step, MIN_ZOOM), MAX_ZOOM)
-        actual_factor = new_zoom / self.zoom_factor
-        self.scale(actual_factor, actual_factor)
-        self.zoom_changed.emit(self.zoom_factor)
-        self.viewport().update()
+        steps = float(delta) / 120.0
+        step_factor = 1.15 ** steps
+        self._apply_zoom(self.zoom_factor * step_factor, anchor_vp_pos=event.position())
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent | None) -> None:

@@ -483,3 +483,59 @@ def test_mainwindow_delete_image_and_label_with_confirmation(
     assert window.scene.image_width == 0
     assert len(window.scene.all_items()) == 0
     assert window.status_image_lbl.text() == "0 images"
+
+
+def test_zoom_near_bottom_edge_keeps_target_under_cursor_and_allows_overscroll(
+    qtbot, tmp_path: Path
+) -> None:
+    """Zooming into the bottom edge of an image keeps that point anchored and allows centering it."""
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QWheelEvent
+
+    img_dir = tmp_path / "zoom_edge"
+    img_dir.mkdir()
+    img_path = img_dir / "tall.png"
+    Image.new("RGB", (600, 800), color=(40, 80, 120)).save(img_path)
+
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    window.open_image_folder(img_dir)
+
+    view = window.view
+    vp = view.viewport()
+    vp_rect = vp.rect()
+
+    # Target a point right near the very bottom of the image (y = 796 out of 800).
+    bottom_scene_pt = QPointF(300.0, 796.0)
+    vp_before = QPointF(view.mapFromScene(bottom_scene_pt))
+    assert vp_rect.contains(vp_before.toPoint())
+
+    # Zoom in 6 wheel steps directly at that bottom-edge viewport position.
+    zoom_before = view.zoom_factor
+    for _ in range(6):
+        wheel_ev = QWheelEvent(
+            vp_before,
+            vp.mapToGlobal(vp_before),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        view.wheelEvent(wheel_ev)
+
+    assert view.zoom_factor > zoom_before * 2.0
+
+    # The bottom-edge target point must remain anchored under the cursor and inside the viewport.
+    vp_after = QPointF(view.mapFromScene(bottom_scene_pt))
+    assert vp.rect().contains(vp_after.toPoint())
+    assert abs(vp_after.x() - vp_before.x()) <= 3.0
+    assert abs(vp_after.y() - vp_before.y()) <= 3.0
+
+    # Overscroll padding must allow pulling the very bottom edge (y = 800) to the viewport center.
+    view.centerOn(QPointF(300.0, 800.0))
+    bottom_centered_vp = QPointF(view.mapFromScene(QPointF(300.0, 800.0)))
+    assert abs(bottom_centered_vp.y() - vp.rect().height() * 0.5) <= 2.5
