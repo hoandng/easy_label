@@ -14,11 +14,17 @@ from src.services.image_loader import (
     probe_image_metadata,
     scan_image_folder,
 )
-from src.services.workspace import FilterMode, WorkspaceService
+from src.services.workspace import (
+    DiscoveredLabelSource,
+    FilterMode,
+    WorkspaceService,
+    discover_label_sources,
+)
 
 __all__ = [
     "ConversionResult",
     "ConverterService",
+    "DiscoveredLabelSource",
     "EXIF_ORIENTATION_LABELS",
     "EXIF_ORIENTATION_TAG",
     "FilterMode",
@@ -26,6 +32,7 @@ __all__ = [
     "LoadedImage",
     "SUPPORTED_IMAGE_EXTENSIONS",
     "WorkspaceService",
+    "discover_label_sources",
     "is_supported_image",
     "load_image",
     "probe_image_metadata",

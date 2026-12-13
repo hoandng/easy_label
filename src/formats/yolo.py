@@ -85,41 +85,55 @@ def save_data_yaml(
     return path
 
 
+def find_yolo_classes_file(
+    label_dir: Path,
+    image_dir: Path | None = None,
+) -> Path | None:
+    """Search for `classes.txt`, `data.yaml`, or `data.yml` up to 2 parent levels."""
+    search_dirs: list[Path] = [
+        label_dir,
+        label_dir.parent,
+        label_dir.parent.parent,
+    ]
+    if image_dir is not None:
+        search_dirs.extend(
+            [
+                image_dir,
+                image_dir.parent,
+                image_dir.parent.parent,
+            ]
+        )
+
+    filenames = ("classes.txt", "data.yaml", "data.yml")
+    seen_dirs: set[Path] = set()
+    for directory in search_dirs:
+        try:
+            resolved_dir = directory.resolve()
+        except OSError:
+            continue
+        if resolved_dir in seen_dirs or not resolved_dir.is_dir():
+            continue
+        seen_dirs.add(resolved_dir)
+        for fname in filenames:
+            candidate = resolved_dir / fname
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def discover_and_load_yolo_classes(
     label_dir: Path,
     image_dir: Path | None = None,
     registry: ClassRegistry | None = None,
 ) -> ClassRegistry:
-    """Auto-discover `classes.txt` or `data.yaml` near the label/image directory."""
+    """Auto-discover `classes.txt` or `data.yaml` up to 2 parent levels near label/image dirs."""
     reg = registry if registry is not None else ClassRegistry()
-    candidates: list[Path] = [
-        label_dir / "classes.txt",
-        label_dir / "data.yaml",
-        label_dir.parent / "classes.txt",
-        label_dir.parent / "data.yaml",
-    ]
-    if image_dir is not None:
-        candidates.extend(
-            [
-                image_dir / "classes.txt",
-                image_dir / "data.yaml",
-                image_dir.parent / "classes.txt",
-                image_dir.parent / "data.yaml",
-            ]
-        )
-    seen: set[Path] = set()
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved in seen or not candidate.is_file():
-            continue
-        seen.add(resolved)
-        if candidate.suffix.lower() == ".txt":
-            load_classes_txt(candidate, reg)
-            return reg
-        if candidate.suffix.lower() in (".yaml", ".yml"):
-            load_data_yaml(candidate, reg)
-            return reg
-    return reg
+    found = find_yolo_classes_file(label_dir, image_dir=image_dir)
+    if found is None:
+        return reg
+    if found.suffix.lower() == ".txt":
+        return load_classes_txt(found, reg)
+    return load_data_yaml(found, reg)
 
 
 class YoloFormat(AnnotationFormat):

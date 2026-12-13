@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.core import BBox2D, BBoxAnnotation
+from PIL import Image
+
+from src.core import BBox2D, BBoxAnnotation, ClassRegistry, Dataset, ImageRecord
+from src.formats import CocoFormat, PascalVocFormat, YoloFormat, save_data_yaml
 from src.services import WorkspaceService
 
 
@@ -59,3 +62,107 @@ def test_workspace_coco_dataset_save_and_reload(sample_image_dir: Path, tmp_path
     ws_reload.open_folder(sample_image_dir, label_target=coco_file, format_name="coco")
     assert ws_reload.dataset.classes.names() == ["widget"]
     assert len(ws_reload.dataset.images[0].annotations) == 1
+
+
+def test_discover_ultralytics_yolo_and_data_yaml_two_levels_up(tmp_path: Path) -> None:
+    """dataset/images/train/ <-> dataset/labels/train/ with dataset/data.yaml 2 levels up."""
+    img_dir = tmp_path / "dataset" / "images" / "train"
+    lbl_dir = tmp_path / "dataset" / "labels" / "train"
+    img_dir.mkdir(parents=True)
+    lbl_dir.mkdir(parents=True)
+
+    img_path = img_dir / "frame_001.png"
+    Image.new("RGB", (640, 480)).save(img_path)
+
+    reg = ClassRegistry()
+    cat = reg.add("cat")
+    dog = reg.add("dog")
+    save_data_yaml(tmp_path / "dataset" / "data.yaml", reg)
+
+    rec = ImageRecord(
+        image_path=img_path,
+        width=640,
+        height=480,
+        annotations=[BBoxAnnotation(class_id=dog.id, geometry=BBox2D(20.5, 30.5, 220.5, 330.5))],
+    )
+    YoloFormat().save_image(rec, lbl_dir / "frame_001.txt", reg)
+
+    ws = WorkspaceService()
+    sources = ws.discover_sources_for_folder(img_dir)
+    assert len(sources) == 1
+    assert sources[0].format_name == "yolo"
+    assert sources[0].label_target == lbl_dir.resolve()
+    assert sources[0].matched_count == 1
+    assert sources[0].classes_file == (tmp_path / "dataset" / "data.yaml").resolve()
+
+    ws.open_folder(img_dir, label_target=sources[0].label_target, format_name=sources[0].format_name)
+    assert ws.missing_classes_file is False
+    assert ws.dataset.classes.names() == ["cat", "dog"]
+    assert len(ws.dataset.images[0].annotations) == 1
+    assert ws.dataset.classes.get_by_id(ws.dataset.images[0].annotations[0].class_id).name == "dog"
+
+
+def test_discover_pascal_voc_and_coco_sibling_layouts(tmp_path: Path) -> None:
+    # 1. Pascal VOC standard: JPEGImages/ <-> Annotations/
+    voc_root = tmp_path / "voc"
+    jpeg_dir = voc_root / "JPEGImages"
+    ann_dir = voc_root / "Annotations"
+    jpeg_dir.mkdir(parents=True)
+    ann_dir.mkdir(parents=True)
+
+    voc_img = jpeg_dir / "sample.jpg"
+    Image.new("RGB", (320, 240)).save(voc_img, format="JPEG")
+    reg = ClassRegistry()
+    car = reg.add("car")
+    voc_rec = ImageRecord(
+        image_path=voc_img,
+        width=320,
+        height=240,
+        annotations=[BBoxAnnotation(class_id=car.id, geometry=BBox2D(10.0, 20.0, 110.0, 120.0))],
+    )
+    PascalVocFormat().save_image(voc_rec, ann_dir / "sample.xml", reg)
+
+    ws = WorkspaceService()
+    voc_sources = ws.discover_sources_for_folder(jpeg_dir)
+    assert len(voc_sources) == 1
+    assert voc_sources[0].format_name == "pascal_voc"
+    assert voc_sources[0].label_target == ann_dir.resolve()
+
+    # 2. COCO sibling annotations/_annotations.coco.json
+    coco_root = tmp_path / "coco_ds"
+    coco_imgs = coco_root / "images"
+    coco_anns = coco_root / "annotations"
+    coco_imgs.mkdir(parents=True)
+    coco_anns.mkdir(parents=True)
+
+    c_img = coco_imgs / "pic.png"
+    Image.new("RGB", (400, 300)).save(c_img)
+    c_reg = ClassRegistry()
+    bike = c_reg.add("bicycle")
+    c_rec = ImageRecord(
+        image_path=c_img,
+        width=400,
+        height=300,
+        annotations=[BBoxAnnotation(class_id=bike.id, geometry=BBox2D(15.25, 25.5, 215.25, 225.5))],
+    )
+    coco_json = coco_anns / "_annotations.coco.json"
+    CocoFormat().save_dataset(Dataset(images=[c_rec], classes=c_reg, root_dir=coco_imgs), coco_json)
+
+    coco_sources = ws.discover_sources_for_folder(coco_imgs)
+    assert len(coco_sources) == 1
+    assert coco_sources[0].format_name == "coco"
+    assert coco_sources[0].label_target == coco_json.resolve()
+
+
+def test_yolo_missing_classes_file_creates_placeholders_and_flags(tmp_path: Path) -> None:
+    img_dir = tmp_path / "yolo_no_classes"
+    img_dir.mkdir()
+    img_path = img_dir / "a.png"
+    Image.new("RGB", (200, 100)).save(img_path)
+    (img_dir / "a.txt").write_text("1 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+
+    ws = WorkspaceService()
+    ws.open_folder(img_dir, label_target=img_dir, format_name="yolo")
+    assert ws.missing_classes_file is True
+    assert len(ws.dataset.images[0].annotations) == 1
+    assert ws.dataset.classes.names() == ["class_0", "class_1"]

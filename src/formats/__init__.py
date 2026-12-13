@@ -14,6 +14,7 @@ from src.formats.pascal_voc import PascalVocFormat
 from src.formats.yolo import (
     YoloFormat,
     discover_and_load_yolo_classes,
+    find_yolo_classes_file,
     load_classes_txt,
     load_data_yaml,
     save_classes_txt,
@@ -40,6 +41,7 @@ __all__ = [
     "YoloFormat",
     "create_default_registry",
     "discover_and_load_yolo_classes",
+    "find_yolo_classes_file",
     "format_decimal",
     "load_classes_txt",
     "load_data_yaml",

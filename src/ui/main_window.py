@@ -46,7 +46,7 @@ from src.ui.commands import (
     DeleteAnnotationCommand,
     UpdateGeometryCommand,
 )
-from src.ui.dialogs import ClassPickerDialog, ExportDialog, SettingsDialog
+from src.ui.dialogs import ClassPickerDialog, ExportDialog, LabelSourcePickerDialog, SettingsDialog
 from src.ui.panels import ClassPanel, FileListPanel, InspectorPanel, LabelListPanel
 from src.ui.themes import CANVAS_BACKGROUNDS, apply_theme, load_svg_icon
 
@@ -170,6 +170,11 @@ class MainWindow(QMainWindow):
         self.change_label_dir_act = QAction("Change Label Directory...", self)
         self.change_label_dir_act.setShortcut(QKeySequence(sc.change_label_dir))
         self.change_label_dir_act.triggered.connect(self.change_label_dir_dialog)
+
+        self.reload_labels_act = QAction("Reload Labels from Disk", self)
+        self.reload_labels_act.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        self.reload_labels_act.setToolTip("Reload existing annotations for the active format from disk")
+        self.reload_labels_act.triggered.connect(self.reload_labels_from_disk)
 
         self.save_act = QAction("Save", self)
         self.save_act.setShortcut(QKeySequence(sc.save))
@@ -342,6 +347,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.open_folder_act)
         file_menu.addAction(self.open_coco_act)
         file_menu.addAction(self.change_label_dir_act)
+        file_menu.addAction(self.reload_labels_act)
         file_menu.addSeparator()
         file_menu.addAction(self.save_act)
         file_menu.addAction(self.save_all_act)
@@ -561,19 +567,74 @@ class MainWindow(QMainWindow):
     # Dataset / Image Loading & Saving
     # ------------------------------------------------------------------
 
+    def _sync_format_combo(self) -> None:
+        self.format_combo.blockSignals(True)
+        for i in range(self.format_combo.count()):
+            if self.format_combo.itemData(i) == self.workspace.active_format_name:
+                self.format_combo.setCurrentIndex(i)
+                break
+        self.format_combo.blockSignals(False)
+
+    def _format_load_status_message(self, total_boxes: int) -> str:
+        fmt_display = self.workspace.active_format.display_name
+        if total_boxes <= 0:
+            return f"Opened folder ({len(self.workspace.dataset.images)} images, {fmt_display})"
+        if self.workspace.missing_classes_file:
+            return (
+                f"Loaded {total_boxes} box(es) ({fmt_display}) — "
+                f"no classes.txt/data.yaml found; rename classes in Classes panel"
+            )
+        target_name = self.workspace.label_target.name if self.workspace.label_target else ""
+        return f"Loaded {total_boxes} box(es) from {fmt_display} ({target_name})"
+
     def open_image_folder(
         self,
         image_dir: Path,
         *,
         label_target: Path | None = None,
         format_name: str | None = None,
+        auto_discover: bool = True,
+        prompt_on_conflict: bool = True,
     ) -> None:
         self._maybe_auto_save_current()
+        image_dir = Path(image_dir)
+        resolved_format = format_name
+        resolved_target = label_target
+        preload_labels = True
+
+        # Auto-discover pre-existing labels across standard folders & formats when not explicitly specified.
+        if auto_discover and resolved_target is None and resolved_format is None:
+            discovered = self.workspace.discover_sources_for_folder(image_dir)
+            if len(discovered) == 1:
+                chosen = discovered[0]
+                resolved_format = chosen.format_name
+                resolved_target = chosen.label_target
+            elif len(discovered) > 1:
+                if prompt_on_conflict:
+                    dlg = LabelSourcePickerDialog(discovered, image_dir, parent=self)
+                    if dlg.exec() == LabelSourcePickerDialog.DialogCode.Accepted:
+                        chosen = dlg.selected_source()
+                        if chosen is not None:
+                            resolved_format = chosen.format_name
+                            resolved_target = chosen.label_target
+                        else:
+                            preload_labels = False
+                    else:
+                        preload_labels = False
+                else:
+                    chosen = discovered[0]
+                    resolved_format = chosen.format_name
+                    resolved_target = chosen.label_target
+
         self.workspace.open_folder(
             image_dir,
-            label_target=label_target,
-            format_name=format_name or self.workspace.active_format_name,
+            label_target=resolved_target,
+            format_name=resolved_format or self.workspace.active_format_name,
+            preload_labels=preload_labels,
         )
+        self.settings.active_format = self.workspace.active_format_name
+        self._sync_format_combo()
+
         self.settings.last_image_dir = str(image_dir)
         if self.workspace.dataset.label_dir is not None:
             self.settings.last_label_dir = str(self.workspace.dataset.label_dir)
@@ -590,11 +651,52 @@ class MainWindow(QMainWindow):
 
         if self.workspace.dataset.images:
             self.load_image_at_index(0)
+            self.status_message_lbl.setText(
+                self._format_load_status_message(self.workspace.total_annotation_count())
+            )
         else:
             self.scene.clear_image()
             self.exif_banner.hide()
             self._sync_all(None)
             self.status_image_lbl.setText("0 images")
+
+    def reload_labels_from_disk(self, *, confirm_dirty: bool = True) -> None:
+        """Reload annotations for the active format from disk."""
+        if not self.workspace.dataset.images:
+            return
+        if confirm_dirty and self.workspace.has_dirty_records():
+            ans = QMessageBox.question(
+                self,
+                "Reload Labels from Disk",
+                "You have unsaved annotation edits. Discard them and reload labels from disk?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        fmt_name = self.workspace.active_format_name
+        target = self.workspace.label_target
+        sources = self.workspace.discover_sources_for_current_dataset(format_filter=fmt_name)
+        if sources:
+            resolved_target = target.resolve() if target is not None else None
+            target_has_matches = any(
+                s.label_target.resolve() == resolved_target for s in sources
+            )
+            if not target_has_matches:
+                target = sources[0].label_target
+
+        total = self.workspace.reload_labels_from_disk(format_name=fmt_name, label_target=target)
+        if len(self.workspace.dataset.classes) == 0:
+            self.workspace.dataset.classes.add("object")
+
+        self.undo_stack.clear()
+        self.class_panel.sync_classes(self.workspace.dataset.classes)
+        self._active_class_id = self.class_panel.active_class_id
+        self._update_active_class_color()
+        self.file_panel.set_records(self.workspace.dataset.images, self.workspace.current_index)
+        self._sync_all(None)
+        self.status_message_lbl.setText(self._format_load_status_message(total))
 
     def open_image_folder_dialog(self) -> None:
         start_dir = self.settings.last_image_dir or str(Path.cwd())
@@ -1080,8 +1182,36 @@ class MainWindow(QMainWindow):
     def _on_format_combo_changed(self) -> None:
         fmt_name = str(self.format_combo.currentData())
         self.settings.active_format = fmt_name
+
+        # Smart reload: if no unsaved edits exist, auto-discover & load disk labels for the new format.
+        if self.workspace.dataset.images and not self.workspace.has_dirty_records():
+            sources = self.workspace.discover_sources_for_current_dataset(format_filter=fmt_name)
+            if sources:
+                total = self.workspace.reload_labels_from_disk(
+                    format_name=fmt_name,
+                    label_target=sources[0].label_target,
+                )
+                if len(self.workspace.dataset.classes) == 0:
+                    self.workspace.dataset.classes.add("object")
+                self.undo_stack.clear()
+                self.class_panel.sync_classes(self.workspace.dataset.classes)
+                self._active_class_id = self.class_panel.active_class_id
+                self._update_active_class_color()
+                self.file_panel.set_records(self.workspace.dataset.images, self.workspace.current_index)
+                self._sync_all(None)
+                self.status_message_lbl.setText(self._format_load_status_message(total))
+                return
+
         self.workspace.set_active_format(fmt_name, reload_from_disk=False)
-        self.status_message_lbl.setText(f"Active format: {self.workspace.active_format.display_name}")
+        if self.workspace.has_dirty_records():
+            self.status_message_lbl.setText(
+                f"Active format: {self.workspace.active_format.display_name} "
+                "(kept unsaved edits; use File → Reload Labels to load from disk)"
+            )
+        else:
+            self.status_message_lbl.setText(
+                f"Active format: {self.workspace.active_format.display_name}"
+            )
 
     # ------------------------------------------------------------------
     # Status Bar Updates

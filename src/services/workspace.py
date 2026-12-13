@@ -1,7 +1,9 @@
-"""Workspace service coordinating image folders, active format I/O, filters, and auto-save."""
+"""Workspace service coordinating image folders, auto-discovery, active format I/O, and auto-save."""
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -13,6 +15,7 @@ from src.formats import (
     FormatRegistry,
     create_default_registry,
     discover_and_load_yolo_classes,
+    find_yolo_classes_file,
     load_classes_txt,
     load_data_yaml,
     save_classes_txt,
@@ -21,6 +24,248 @@ from src.formats import (
 from src.services.image_loader import probe_image_metadata, scan_image_folder
 
 FilterMode = Literal["all", "labeled", "unlabeled"]
+
+_IGNORED_YOLO_TXT_NAMES: frozenset[str] = frozenset({"classes.txt", "readme.txt", "notes.txt"})
+
+
+@dataclass(frozen=True)
+class DiscoveredLabelSource:
+    """A pre-existing annotation source discovered on disk for a set of images."""
+
+    format_name: str
+    display_name: str
+    label_target: Path
+    matched_count: int
+    classes_file: Path | None = None
+
+
+def _substitute_path_segment(path: Path, target_segment: str, replacement: str) -> list[Path]:
+    """Replace any matching path segment (case-insensitive) from deepest upward."""
+    parts = list(path.parts)
+    results: list[Path] = []
+    target_lower = target_segment.lower()
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx].lower() == target_lower:
+            new_parts = list(parts)
+            new_parts[idx] = replacement
+            results.append(Path(*new_parts))
+    return results
+
+
+def _candidate_label_dirs(image_dir: Path) -> list[Path]:
+    """Build ordered, deduplicated list of standard candidate label directories."""
+    raw: list[Path] = [
+        image_dir,
+        image_dir / "labels",
+        image_dir / "annotations",
+        image_dir / "Annotations",
+    ]
+    # Ultralytics YOLO standard: .../images/<split> -> .../labels/<split>
+    raw.extend(_substitute_path_segment(image_dir, "images", "labels"))
+    raw.extend(_substitute_path_segment(image_dir, "images", "annotations"))
+    raw.extend(_substitute_path_segment(image_dir, "images", "Annotations"))
+    # Pascal VOC standard: .../JPEGImages -> .../Annotations
+    raw.extend(_substitute_path_segment(image_dir, "JPEGImages", "Annotations"))
+    raw.extend(_substitute_path_segment(image_dir, "JPEGImages", "annotations"))
+    # Direct sibling folders
+    raw.extend(
+        [
+            image_dir.parent / "labels",
+            image_dir.parent / "annotations",
+            image_dir.parent / "Annotations",
+        ]
+    )
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for candidate in raw:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            unique.append(resolved)
+    return unique
+
+
+def _candidate_coco_dirs(image_dir: Path) -> list[Path]:
+    """Build ordered, deduplicated list of directories likely to contain COCO JSON files."""
+    raw: list[Path] = [
+        image_dir,
+        image_dir / "annotations",
+        image_dir / "Annotations",
+        image_dir.parent,
+        image_dir.parent / "annotations",
+        image_dir.parent / "Annotations",
+    ]
+    # Dataset root two levels up for dataset/images/train -> dataset/annotations/
+    if image_dir.parent.name.lower() == "images":
+        raw.extend(
+            [
+                image_dir.parent.parent / "annotations",
+                image_dir.parent.parent / "Annotations",
+                image_dir.parent.parent,
+            ]
+        )
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for candidate in raw:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            unique.append(resolved)
+    return unique
+
+
+def _inspect_coco_json(json_path: Path, image_names: set[str], image_rel_paths: set[str]) -> int:
+    """Return number of dataset images matched in a valid COCO JSON with >= 1 annotation."""
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    images = payload.get("images")
+    annotations = payload.get("annotations")
+    categories = payload.get("categories")
+    if not (isinstance(images, list) and isinstance(annotations, list) and isinstance(categories, list)):
+        return 0
+    if not annotations:
+        return 0
+
+    matched_image_ids: set[int] = set()
+    for img_entry in images:
+        if not isinstance(img_entry, dict) or "file_name" not in img_entry or "id" not in img_entry:
+            continue
+        fname = str(img_entry["file_name"])
+        norm_rel = Path(fname).as_posix()
+        base = Path(fname).name
+        if norm_rel in image_rel_paths or base in image_names:
+            try:
+                matched_image_ids.add(int(img_entry["id"]))
+            except (TypeError, ValueError):
+                continue
+
+    if not matched_image_ids:
+        return 0
+
+    # Count matched images that actually have annotations referenced in this COCO file.
+    annotated_ids: set[int] = set()
+    for ann in annotations:
+        if isinstance(ann, dict) and "image_id" in ann:
+            try:
+                iid = int(ann["image_id"])
+            except (TypeError, ValueError):
+                continue
+            if iid in matched_image_ids:
+                annotated_ids.add(iid)
+    return len(annotated_ids)
+
+
+def discover_label_sources(
+    image_dir: Path,
+    image_paths: list[Path],
+    format_registry: FormatRegistry,
+    *,
+    format_filter: str | None = None,
+) -> list[DiscoveredLabelSource]:
+    """Auto-discover existing YOLO, Pascal VOC, and COCO label sources for `image_paths`."""
+    if not image_paths:
+        return []
+
+    resolved_img_dir = Path(image_dir).resolve()
+    image_stems = {p.stem for p in image_paths}
+    image_names = {p.name for p in image_paths}
+    image_rel_paths: set[str] = set()
+    for p in image_paths:
+        try:
+            image_rel_paths.add(p.resolve().relative_to(resolved_img_dir).as_posix())
+        except ValueError:
+            image_rel_paths.add(p.name)
+
+    filter_key = format_filter.strip().lower() if format_filter else None
+    discovered: list[DiscoveredLabelSource] = []
+
+    # 1. Per-image formats (YOLO, Pascal VOC, and any future per-image adapters)
+    per_image_formats = [
+        fmt
+        for fmt in format_registry.all_formats()
+        if fmt.kind == "per_image" and (filter_key is None or fmt.name == filter_key)
+    ]
+    if per_image_formats:
+        for cand_dir in _candidate_label_dirs(resolved_img_dir):
+            for fmt in per_image_formats:
+                ext = fmt.file_extension.lower()
+                matched = 0
+                try:
+                    entries = list(cand_dir.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    if not entry.is_file() or entry.suffix.lower() != ext:
+                        continue
+                    if fmt.name == "yolo" and entry.name.lower() in _IGNORED_YOLO_TXT_NAMES:
+                        continue
+                    if entry.stem in image_stems:
+                        matched += 1
+                if matched > 0:
+                    cls_file = (
+                        find_yolo_classes_file(cand_dir, image_dir=resolved_img_dir)
+                        if fmt.name == "yolo"
+                        else None
+                    )
+                    discovered.append(
+                        DiscoveredLabelSource(
+                            format_name=fmt.name,
+                            display_name=fmt.display_name,
+                            label_target=cand_dir,
+                            matched_count=matched,
+                            classes_file=cls_file,
+                        )
+                    )
+
+    # 2. Dataset-level formats (COCO JSON)
+    dataset_formats = [
+        fmt
+        for fmt in format_registry.all_formats()
+        if fmt.kind == "dataset" and (filter_key is None or fmt.name == filter_key)
+    ]
+    if dataset_formats:
+        seen_files: set[Path] = set()
+        for coco_dir in _candidate_coco_dirs(resolved_img_dir):
+            for fmt in dataset_formats:
+                ext = fmt.file_extension.lower()
+                try:
+                    entries = sorted(coco_dir.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for entry in entries:
+                    if not entry.is_file() or entry.suffix.lower() != ext:
+                        continue
+                    resolved_file = entry.resolve()
+                    if resolved_file in seen_files:
+                        continue
+                    seen_files.add(resolved_file)
+                    if fmt.name == "coco":
+                        matched = _inspect_coco_json(resolved_file, image_names, image_rel_paths)
+                        if matched > 0:
+                            discovered.append(
+                                DiscoveredLabelSource(
+                                    format_name=fmt.name,
+                                    display_name=fmt.display_name,
+                                    label_target=resolved_file,
+                                    matched_count=matched,
+                                )
+                            )
+
+    # Prefer highest matched count, keeping discovery priority order on ties.
+    discovered.sort(key=lambda s: -s.matched_count)
+    return discovered
 
 
 class WorkspaceService:
@@ -41,6 +286,7 @@ class WorkspaceService:
         self.active_format_name: str = "yolo"
         self.label_target: Path | None = None
         self.current_index: int = -1
+        self.missing_classes_file: bool = False
         self._loaded_records: set[Path] = set()
 
     @property
@@ -52,6 +298,47 @@ class WorkspaceService:
         if 0 <= self.current_index < len(self.dataset.images):
             return self.dataset.images[self.current_index]
         return None
+
+    def has_any_annotations(self) -> bool:
+        return any(rec.has_annotations for rec in self.dataset.images)
+
+    def has_dirty_records(self) -> bool:
+        return any(rec.dirty for rec in self.dataset.images)
+
+    def total_annotation_count(self) -> int:
+        return sum(len(rec.annotations) for rec in self.dataset.images)
+
+    def discover_sources_for_folder(
+        self,
+        image_dir: Path,
+        *,
+        recursive: bool = False,
+        format_filter: str | None = None,
+    ) -> list[DiscoveredLabelSource]:
+        """Discover existing label sources on disk before opening `image_dir`."""
+        image_paths = scan_image_folder(Path(image_dir), recursive=recursive)
+        return discover_label_sources(
+            Path(image_dir),
+            image_paths,
+            self.format_registry,
+            format_filter=format_filter,
+        )
+
+    def discover_sources_for_current_dataset(
+        self,
+        *,
+        format_filter: str | None = None,
+    ) -> list[DiscoveredLabelSource]:
+        """Discover existing label sources on disk for the currently opened image directory."""
+        if self.dataset.root_dir is None or not self.dataset.images:
+            return []
+        image_paths = [rec.image_path for rec in self.dataset.images]
+        return discover_label_sources(
+            self.dataset.root_dir,
+            image_paths,
+            self.format_registry,
+            format_filter=format_filter,
+        )
 
     def open_folder(
         self,
@@ -78,6 +365,7 @@ class WorkspaceService:
             label_dir=None,
         )
         self._loaded_records.clear()
+        self.missing_classes_file = False
 
         fmt = self.active_format
         if label_target is None:
@@ -92,12 +380,14 @@ class WorkspaceService:
             self.label_target.parent if self.label_target.suffix else self.label_target
         )
 
-        # Auto-discover classes.txt / data.yaml if present.
-        discover_and_load_yolo_classes(
-            self.dataset.label_dir,
-            image_dir=image_dir,
-            registry=self.dataset.classes,
-        )
+        # Auto-discover classes.txt / data.yaml up to 2 parent levels if present.
+        classes_file = find_yolo_classes_file(self.dataset.label_dir, image_dir=image_dir)
+        if classes_file is not None:
+            discover_and_load_yolo_classes(
+                self.dataset.label_dir,
+                image_dir=image_dir,
+                registry=self.dataset.classes,
+            )
 
         if preload_labels and self.label_target is not None:
             if fmt.kind == "dataset":
@@ -111,8 +401,80 @@ class WorkspaceService:
             else:
                 self._preload_per_image_labels()
 
+        self.missing_classes_file = (
+            fmt.name == "yolo"
+            and self.total_annotation_count() > 0
+            and classes_file is None
+        )
         self.current_index = 0 if self.dataset.images else -1
         return self.dataset
+
+    def reload_labels_from_disk(
+        self,
+        *,
+        format_name: str | None = None,
+        label_target: Path | None = None,
+    ) -> int:
+        """Reload annotations from disk for all images in the current dataset.
+
+        Returns the total number of annotations loaded.
+        """
+        if format_name is not None:
+            fmt = self.format_registry.get(format_name)
+            self.active_format_name = fmt.name
+        else:
+            fmt = self.active_format
+
+        if label_target is not None:
+            self.label_target = Path(label_target)
+        elif self.label_target is None and self.dataset.root_dir is not None:
+            if fmt.kind == "dataset":
+                self.label_target = self.dataset.root_dir / f"annotations{fmt.file_extension}"
+            else:
+                self.label_target = self.dataset.root_dir
+
+        if self.label_target is not None:
+            self.dataset.label_dir = (
+                self.label_target.parent if self.label_target.suffix else self.label_target
+            )
+
+        # Reset in-memory annotations and class list before reading disk source cleanly.
+        for rec in self.dataset.images:
+            rec.annotations = []
+            rec.dirty = False
+            rec.label_path = None
+        self.dataset.classes = ClassRegistry()
+        self._loaded_records.clear()
+        self.missing_classes_file = False
+
+        classes_file: Path | None = None
+        if self.dataset.label_dir is not None:
+            classes_file = find_yolo_classes_file(
+                self.dataset.label_dir,
+                image_dir=self.dataset.root_dir,
+            )
+            if classes_file is not None:
+                discover_and_load_yolo_classes(
+                    self.dataset.label_dir,
+                    image_dir=self.dataset.root_dir,
+                    registry=self.dataset.classes,
+                )
+
+        if self.label_target is not None:
+            if fmt.kind == "dataset":
+                if self.label_target.is_file() or (
+                    self.label_target.is_dir()
+                    and (self.label_target / f"annotations{fmt.file_extension}").is_file()
+                ):
+                    fmt.load_dataset(self.dataset, self.label_target)
+                    for rec in self.dataset.images:
+                        self._loaded_records.add(rec.image_path.resolve())
+            else:
+                self._preload_per_image_labels()
+
+        total = self.total_annotation_count()
+        self.missing_classes_file = fmt.name == "yolo" and total > 0 and classes_file is None
+        return total
 
     def _resolve_per_image_label_dir(self) -> Path | None:
         if self.label_target is None:
@@ -151,6 +513,9 @@ class WorkspaceService:
 
         if label_target is not None:
             self.label_target = Path(label_target)
+            self.dataset.label_dir = (
+                self.label_target.parent if self.label_target.suffix else self.label_target
+            )
         elif self.dataset.root_dir is not None:
             if fmt.kind == "dataset":
                 base = self.dataset.label_dir or self.dataset.root_dir
@@ -159,11 +524,7 @@ class WorkspaceService:
                 self.label_target = self.dataset.label_dir or self.dataset.root_dir
 
         if reload_from_disk and self.label_target is not None:
-            self._loaded_records.clear()
-            if fmt.kind == "dataset":
-                fmt.load_dataset(self.dataset, self.label_target)
-            else:
-                self._preload_per_image_labels()
+            self.reload_labels_from_disk(format_name=fmt.name, label_target=self.label_target)
 
     def ensure_record_metadata(self, record: ImageRecord) -> ImageRecord:
         """Ensure width, height, depth, and EXIF orientation are populated on `record`."""
@@ -230,6 +591,7 @@ class WorkspaceService:
         )
         if fmt.name == "yolo" and self.export_options.write_classes_file and len(self.dataset.classes) > 0:
             save_classes_txt(label_dir / "classes.txt", self.dataset.classes)
+            self.missing_classes_file = False
         record.label_path = out_path
         record.dirty = False
         return out_path

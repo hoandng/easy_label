@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PIL import Image
 import pytest
 from PyQt6.QtCore import QPointF, Qt
 
 from src.config import AppSettings
+from src.core import BBox2D, BBoxAnnotation, ClassRegistry, ImageRecord
+from src.formats import PascalVocFormat, YoloFormat
+from src.ui.dialogs import LabelSourcePickerDialog
 from src.ui.main_window import MainWindow
 
 
@@ -191,3 +195,110 @@ def test_settings_json_persistence(tmp_path: Path) -> None:
     assert loaded.snap_to_pixel is True
     assert loaded.voc_float_mode is False
     assert loaded.yolo_precision == 12
+
+
+def test_mainwindow_auto_discovers_voc_and_smart_format_switch(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Opening a folder with pre-existing VOC labels auto-switches format and renders boxes."""
+    voc_root = tmp_path / "voc_ds"
+    jpeg_dir = voc_root / "JPEGImages"
+    ann_dir = voc_root / "Annotations"
+    jpeg_dir.mkdir(parents=True)
+    ann_dir.mkdir(parents=True)
+
+    img_path = jpeg_dir / "img1.png"
+    Image.new("RGB", (640, 480)).save(img_path)
+
+    reg = ClassRegistry()
+    person = reg.add("person")
+    rec = ImageRecord(
+        image_path=img_path,
+        width=640,
+        height=480,
+        annotations=[BBoxAnnotation(class_id=person.id, geometry=BBox2D(40.5, 50.5, 240.5, 350.5))],
+    )
+    PascalVocFormat().save_image(rec, ann_dir / "img1.xml", reg)
+
+    # Start MainWindow with default active_format='yolo'
+    window = MainWindow(settings=AppSettings(active_format="yolo", auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+
+    window.open_image_folder(jpeg_dir)
+
+    assert window.workspace.active_format_name == "pascal_voc"
+    assert window.format_combo.currentData() == "pascal_voc"
+    assert len(window.scene.all_items()) == 1
+    assert window.label_panel.list_widget.count() == 1
+    assert window.scene.all_items()[0].geometry_model() == BBox2D(40.5, 50.5, 240.5, 350.5)
+
+    # Now also add a YOLO label in sibling labels/ folder and test smart format switch on toolbar
+    yolo_dir = voc_root / "labels"
+    yolo_dir.mkdir()
+    yolo_reg = ClassRegistry()
+    cat = yolo_reg.add("cat")
+    yolo_rec = ImageRecord(
+        image_path=img_path,
+        width=640,
+        height=480,
+        annotations=[
+            BBoxAnnotation(class_id=cat.id, geometry=BBox2D(10.0, 10.0, 110.0, 110.0)),
+            BBoxAnnotation(class_id=cat.id, geometry=BBox2D(200.0, 200.0, 300.0, 300.0)),
+        ],
+    )
+    YoloFormat().save_image(yolo_rec, yolo_dir / "img1.txt", yolo_reg)
+    (yolo_dir / "classes.txt").write_text("cat\n", encoding="utf-8")
+
+    # Session has no dirty edits -> switching toolbar format to YOLO auto-loads the 2 YOLO boxes
+    yolo_idx = window.format_combo.findData("yolo")
+    window.format_combo.setCurrentIndex(yolo_idx)
+    assert window.workspace.active_format_name == "yolo"
+    assert len(window.scene.all_items()) == 2
+    assert window.workspace.dataset.classes.names() == ["cat"]
+
+    # Mark record dirty -> switching format back to Pascal VOC must preserve in-memory edits
+    window.workspace.current_record.dirty = True
+    voc_idx = window.format_combo.findData("pascal_voc")
+    window.format_combo.setCurrentIndex(voc_idx)
+    assert window.workspace.active_format_name == "pascal_voc"
+    assert len(window.scene.all_items()) == 2  # Kept dirty in-memory boxes
+
+    # Explicit Reload Labels from Disk replaces dirty boxes with the 1 VOC box on disk
+    window.reload_labels_from_disk(confirm_dirty=False)
+    assert len(window.scene.all_items()) == 1
+    assert window.workspace.dataset.classes.names() == ["person"]
+
+    # Opening folder again when BOTH YOLO & VOC exist invokes LabelSourcePickerDialog
+    called = {"count": 0}
+
+    def fake_exec(self_dlg) -> int:
+        called["count"] += 1
+        # Select the YOLO entry explicitly
+        for r in range(self_dlg.list_widget.count()):
+            if "YOLO" in self_dlg.list_widget.item(r).text():
+                self_dlg.list_widget.setCurrentRow(r)
+                break
+        return int(LabelSourcePickerDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(LabelSourcePickerDialog, "exec", fake_exec)
+    window.open_image_folder(jpeg_dir)
+    assert called["count"] == 1
+    assert window.workspace.active_format_name == "yolo"
+    assert len(window.scene.all_items()) == 2
+
+
+def test_mainwindow_yolo_missing_classes_status_hint(qtbot, tmp_path: Path) -> None:
+    img_dir = tmp_path / "raw_yolo"
+    img_dir.mkdir()
+    Image.new("RGB", (200, 100)).save(img_dir / "sample.png")
+    (img_dir / "sample.txt").write_text("0 0.5 0.5 0.4 0.4\n", encoding="utf-8")
+
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_image_folder(img_dir)
+
+    assert len(window.scene.all_items()) == 1
+    assert window.workspace.missing_classes_file is True
+    assert "classes.txt/data.yaml" in window.status_message_lbl.text()
