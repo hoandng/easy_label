@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from src.core.geometry import BBox2D
-from src.core.models import BBoxAnnotation, Dataset, ImageRecord
+from src.core.geometry import BBox2D, Keypoint2D
+from src.core.models import BBoxAnnotation, Dataset, ImageRecord, KeypointSchema
 from src.core.validation import clamp_and_validate_bbox
 from src.formats.base import AnnotationFormat, ExportOptions
 
@@ -42,6 +42,7 @@ class CocoFormat(AnnotationFormat):
 
         # 1. Load categories and map COCO category_id -> internal ClassRegistry class_id.
         coco_cat_to_class_id: dict[int, int] = {}
+        loaded_schema: KeypointSchema | None = None
         for cat in payload.get("categories", []):
             cat_id = int(cat["id"])
             cat_name = str(cat["name"]).strip()
@@ -49,6 +50,18 @@ class CocoFormat(AnnotationFormat):
                 continue
             cls_item = dataset.classes.get_or_create(cat_name)
             coco_cat_to_class_id[cat_id] = cls_item.id
+            if loaded_schema is None and isinstance(cat.get("keypoints"), list) and cat["keypoints"]:
+                kpt_names = [str(k) for k in cat["keypoints"]]
+                skel: list[tuple[int, int]] = []
+                for pair in cat.get("skeleton", []):
+                    if isinstance(pair, list) and len(pair) == 2:
+                        # COCO skeleton uses 1-based keypoint indices
+                        a, b = int(pair[0]) - 1, int(pair[1]) - 1
+                        if 0 <= a < len(kpt_names) and 0 <= b < len(kpt_names):
+                            skel.append((a, b))
+                loaded_schema = KeypointSchema(names=kpt_names, dim=3, skeleton=skel)
+        if loaded_schema is not None:
+            dataset.keypoint_schema = loaded_schema
 
         # 2. Index existing records by relative/basename so we attach to loaded images cleanly.
         records_by_name: dict[str, ImageRecord] = {}
@@ -125,10 +138,32 @@ class CocoFormat(AnnotationFormat):
                 internal_class_id = cls_item.id
                 coco_cat_to_class_id[cat_id] = internal_class_id
 
+            keypoints: list[Keypoint2D] = []
+            raw_kpts = ann_entry.get("keypoints")
+            if isinstance(raw_kpts, list) and len(raw_kpts) >= 3 and len(raw_kpts) % 3 == 0:
+                for i in range(0, len(raw_kpts), 3):
+                    try:
+                        kx = float(raw_kpts[i])
+                        ky = float(raw_kpts[i + 1])
+                        kv = int(round(float(raw_kpts[i + 2])))
+                    except (TypeError, ValueError):
+                        continue
+                    kp_idx = i // 3
+                    kp = Keypoint2D(
+                        x=kx,
+                        y=ky,
+                        visibility=kv,
+                        name=dataset.keypoint_schema.name_for(kp_idx),
+                    )
+                    if record.width > 0 and record.height > 0:
+                        kp = kp.clamp(record.width, record.height)
+                    keypoints.append(kp)
+
             record.annotations.append(
                 BBoxAnnotation(
                     class_id=internal_class_id,
                     geometry=bbox,
+                    keypoints=keypoints,
                     attributes={"coco_id": ann_entry.get("id"), "iscrowd": int(ann_entry.get("iscrowd", 0))},
                 )
             )
@@ -146,18 +181,27 @@ class CocoFormat(AnnotationFormat):
         json_path = self.resolve_json_path(target_path)
         json_path.parent.mkdir(parents=True, exist_ok=True)
 
+        has_any_keypoints = any(
+            ann.has_keypoints
+            for rec in dataset.images
+            for ann in rec.bbox_annotations()
+        )
+        schema = dataset.keypoint_schema
+
         # Build COCO categories (1-based IDs per standard COCO convention).
         categories: list[dict[str, Any]] = []
         class_to_coco_cat_id: dict[int, int] = {}
         for idx, cls_item in enumerate(dataset.classes.all_classes(), start=1):
             class_to_coco_cat_id[cls_item.id] = idx
-            categories.append(
-                {
-                    "id": idx,
-                    "name": cls_item.name,
-                    "supercategory": "",
-                }
-            )
+            cat_entry: dict[str, Any] = {
+                "id": idx,
+                "name": cls_item.name,
+                "supercategory": "",
+            }
+            if has_any_keypoints:
+                cat_entry["keypoints"] = list(schema.names)
+                cat_entry["skeleton"] = [[a + 1, b + 1] for a, b in schema.skeleton]
+            categories.append(cat_entry)
 
         images_out: list[dict[str, Any]] = []
         annotations_out: list[dict[str, Any]] = []
@@ -225,17 +269,35 @@ class CocoFormat(AnnotationFormat):
                 rh = _round_if_needed(h, opts.coco_precision)
                 area = _round_if_needed(rw * rh, opts.coco_precision)
 
-                annotations_out.append(
-                    {
-                        "id": next_ann_id,
-                        "image_id": img_id,
-                        "category_id": class_to_coco_cat_id[ann.class_id],
-                        "bbox": [rx, ry, rw, rh],
-                        "area": area,
-                        "iscrowd": int(ann.attributes.get("iscrowd", 0)),
-                        "segmentation": [],
-                    }
-                )
+                ann_obj: dict[str, Any] = {
+                    "id": next_ann_id,
+                    "image_id": img_id,
+                    "category_id": class_to_coco_cat_id[ann.class_id],
+                    "bbox": [rx, ry, rw, rh],
+                    "area": area,
+                    "iscrowd": int(ann.attributes.get("iscrowd", 0)),
+                    "segmentation": [],
+                }
+                if ann.has_keypoints:
+                    flat_kpts: list[float | int] = []
+                    num_labeled = 0
+                    for kp in ann.keypoints:
+                        ckp = kp.clamp(record.width, record.height) if (record.width > 0 and record.height > 0) else kp
+                        if ckp.is_labeled:
+                            flat_kpts.extend(
+                                [
+                                    _round_if_needed(ckp.x, opts.coco_precision),
+                                    _round_if_needed(ckp.y, opts.coco_precision),
+                                    int(ckp.visibility),
+                                ]
+                            )
+                            num_labeled += 1
+                        else:
+                            flat_kpts.extend([0, 0, 0])
+                    ann_obj["keypoints"] = flat_kpts
+                    ann_obj["num_keypoints"] = num_labeled
+
+                annotations_out.append(ann_obj)
                 next_ann_id += 1
 
         payload = {

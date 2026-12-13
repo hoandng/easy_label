@@ -7,12 +7,14 @@ from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
 from PyQt6.QtWidgets import QFrame, QGraphicsView
 
 from src.core.geometry import BBox2D
+from src.core.models import KeypointSchema
 from src.ui.canvas.overlays.crosshair import CrosshairOverlay
 from src.ui.canvas.overlays.loupe import LoupeOverlay
 from src.ui.canvas.overlays.pixel_grid import PixelGridOverlay
 from src.ui.canvas.scene import AnnotationScene
 from src.ui.canvas.tools.base_tool import BaseTool
 from src.ui.canvas.tools.draw_bbox_tool import DrawBBoxTool
+from src.ui.canvas.tools.draw_keypoint_tool import DrawKeypointTool
 from src.ui.canvas.tools.pan_tool import PanTool
 from src.ui.canvas.tools.select_tool import SelectTool
 
@@ -28,9 +30,16 @@ class AnnotationView(QGraphicsView):
     tool_changed = pyqtSignal(str)
     selection_changed = pyqtSignal(object)  # annotation_id: str | None
     box_created = pyqtSignal(object)  # BBox2D
+    keypoints_annotation_created = pyqtSignal(object, object)  # BBox2D, list[Keypoint2D]
+    keypoint_placed_on_selected = pyqtSignal(str, int, object)  # annotation_id, kp_index, Keypoint2D
+    keypoint_visibility_toggled = pyqtSignal(str, int, bool)  # annotation_id, kp_index, clear_to_zero
     geometry_preview_changed = pyqtSignal(str, object)  # annotation_id, BBox2D
     geometry_edit_finished = pyqtSignal(str, object, object)  # annotation_id, old_bbox, new_bbox
+    annotation_edit_finished = pyqtSignal(
+        str, object, object, object, object
+    )  # annotation_id, old_bbox, new_bbox, old_kpts, new_kpts
     edit_class_requested = pyqtSignal(str)  # annotation_id
+    tool_status_message = pyqtSignal(str)
 
     def __init__(self, scene: AnnotationScene, parent=None) -> None:
         super().__init__(scene, parent)
@@ -49,6 +58,7 @@ class AnnotationView(QGraphicsView):
         # Precision settings
         self.snap_to_pixel: bool = False
         self.active_class_color: str = "#FF5252"
+        self.keypoint_schema: KeypointSchema = KeypointSchema.four_corners()
 
         # Overlays
         self.crosshair_overlay = CrosshairOverlay(enabled=True)
@@ -63,6 +73,7 @@ class AnnotationView(QGraphicsView):
         self._tools: dict[str, BaseTool] = {
             "select": SelectTool(self),
             "draw_bbox": DrawBBoxTool(self),
+            "draw_keypoint": DrawKeypointTool(self),
             "pan": PanTool(self),
         }
         self._active_tool_name: str = "select"

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from src.config import AppSettings
-from src.core import BBox2D, BBoxAnnotation
+from src.core import KPT_OCCLUDED, KPT_VISIBLE, BBox2D, BBoxAnnotation, Keypoint2D
 from src.ui.commands import AddAnnotationCommand
 from src.ui.main_window import MainWindow
 
@@ -86,3 +86,50 @@ def test_inspector_blur_without_edit_preserves_full_float64(qtbot, sample_image_
     # Simulate editingFinished without modifying value
     window.inspector_panel.spin_0.editingFinished.emit()
     assert rec.get_annotation(ann.id).geometry.bounding_box() == high_prec
+
+
+def test_inspector_keypoint_subpixel_edit_and_undo(qtbot, sample_image_dir: Path) -> None:
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_image_folder(sample_image_dir)
+
+    rec = window.workspace.current_record
+    assert rec is not None
+    cls_0 = window.workspace.dataset.classes.all_classes()[0]
+    kpts = [
+        Keypoint2D(10.0, 20.0, KPT_VISIBLE, name="top_left"),
+        Keypoint2D(210.0, 20.0, KPT_VISIBLE, name="top_right"),
+        Keypoint2D(210.0, 120.0, KPT_VISIBLE, name="bottom_right"),
+        Keypoint2D(10.0, 120.0, KPT_VISIBLE, name="bottom_left"),
+    ]
+    ann = BBoxAnnotation(
+        class_id=cls_0.id,
+        geometry=BBox2D(10.0, 20.0, 210.0, 120.0),
+        keypoints=kpts,
+    )
+    window.undo_stack.push(AddAnnotationCommand(rec, ann, window._sync_all))
+
+    insp = window.inspector_panel
+    assert insp.kpt_group.isVisible()
+    assert insp.kp_list.count() == 4
+
+    # Select keypoint #2 (index 1) and edit sub-pixel coordinates + visibility
+    insp.kp_list.setCurrentRow(1)
+    insp.kp_x_spin.setValue(215.375)
+    insp.kp_y_spin.setValue(25.625)
+    insp.kp_apply_btn.click()
+
+    updated_kp = rec.get_annotation(ann.id).keypoints[1]
+    assert updated_kp.x == pytest.approx(215.375, abs=1e-4)
+    assert updated_kp.y == pytest.approx(25.625, abs=1e-4)
+
+    # Toggle visibility to Occluded via Inspector combo -> Undo restores
+    occ_idx = insp.kp_vis_combo.findData(KPT_OCCLUDED)
+    insp.kp_vis_combo.setCurrentIndex(occ_idx)
+    assert rec.get_annotation(ann.id).keypoints[1].visibility == KPT_OCCLUDED
+
+    window.undo_stack.undo()
+    assert rec.get_annotation(ann.id).keypoints[1].visibility == KPT_VISIBLE
+    window.undo_stack.undo()
+    assert rec.get_annotation(ann.id).keypoints[1].x == pytest.approx(210.0, abs=1e-4)

@@ -6,9 +6,10 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QPainter, QPen
 from PyQt6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
-from src.core.geometry import BBox2D, Geometry
+from src.core.geometry import KPT_OCCLUDED, BBox2D, Geometry, Keypoint2D
 from src.ui.canvas.items.base_item import BaseAnnotationItem
 from src.ui.canvas.items.handle_item import HandlePosition, ResizeHandleItem
+from src.ui.canvas.items.keypoint_item import KeypointHandleItem
 
 
 class _LabelBadgeItem(QGraphicsItem):
@@ -125,19 +126,25 @@ class BBoxItem(BaseAnnotationItem):
         class_id: int,
         bbox: BBox2D,
         *,
+        keypoints: list[Keypoint2D] | None = None,
+        skeleton: list[tuple[int, int]] | None = None,
         class_name: str = "",
         color: str = "#FF5252",
         show_center: bool = True,
         show_label: bool = True,
         show_dimensions: bool = True,
+        show_keypoints: bool = True,
     ) -> None:
         super().__init__(annotation_id=annotation_id, class_id=class_id)
         self._bbox: BBox2D = bbox
+        self._keypoints: list[Keypoint2D] = list(keypoints) if keypoints else []
+        self._skeleton: list[tuple[int, int]] = list(skeleton) if skeleton else []
         self._class_name: str = class_name
         self._color: QColor = QColor(color)
         self._show_center: bool = show_center
         self._show_label: bool = show_label
         self._show_dimensions: bool = show_dimensions
+        self._show_keypoints: bool = show_keypoints
         self._hovered: bool = False
         self._selected_state: bool = False
 
@@ -150,7 +157,9 @@ class BBoxItem(BaseAnnotationItem):
             pos: ResizeHandleItem(pos, self._color, parent=self)
             for pos in HandlePosition
         }
+        self._keypoint_items: list[KeypointHandleItem] = []
 
+        self._rebuild_keypoint_items()
         self._sync_children()
         self._update_handle_visibility()
 
@@ -189,6 +198,37 @@ class BBoxItem(BaseAnnotationItem):
     def handles(self) -> dict[HandlePosition, ResizeHandleItem]:
         return self._handles
 
+    def keypoints_model(self) -> list[Keypoint2D]:
+        return list(self._keypoints)
+
+    def set_keypoints_model(
+        self,
+        keypoints: list[Keypoint2D],
+        skeleton: list[tuple[int, int]] | None = None,
+    ) -> None:
+        self.prepareGeometryChange()
+        self._keypoints = list(keypoints)
+        if skeleton is not None:
+            self._skeleton = list(skeleton)
+        self._rebuild_keypoint_items()
+        self.update()
+
+    def keypoint_items(self) -> list[KeypointHandleItem]:
+        return list(self._keypoint_items)
+
+    def _rebuild_keypoint_items(self) -> None:
+        scene = self.scene()
+        for kp_item in self._keypoint_items:
+            kp_item.setParentItem(None)
+            if scene is not None:
+                scene.removeItem(kp_item)
+        self._keypoint_items.clear()
+
+        for idx, kp in enumerate(self._keypoints):
+            kp_item = KeypointHandleItem(idx, kp, parent=self)
+            kp_item.setVisible(self._show_keypoints and kp.is_labeled)
+            self._keypoint_items.append(kp_item)
+
     def update_appearance(
         self,
         *,
@@ -197,16 +237,24 @@ class BBoxItem(BaseAnnotationItem):
         show_center: bool,
         show_label: bool,
         show_dimensions: bool,
+        show_keypoints: bool = True,
+        skeleton: list[tuple[int, int]] | None = None,
     ) -> None:
         self._class_name = class_name
         self._color = QColor(color)
         self._show_center = show_center
         self._show_label = show_label
         self._show_dimensions = show_dimensions
+        self._show_keypoints = show_keypoints
+        if skeleton is not None:
+            self._skeleton = list(skeleton)
 
         self._center_marker.set_color(self._color)
         for handle in self._handles.values():
             handle.set_color(self._color)
+        for kp_item, kp in zip(self._keypoint_items, self._keypoints):
+            kp_item.sync_keypoint(kp)
+            kp_item.setVisible(self._show_keypoints and kp.is_labeled)
 
         self._sync_children()
         self.update()
@@ -240,7 +288,16 @@ class BBoxItem(BaseAnnotationItem):
             handle.setVisible(self._selected_state)
 
     def boundingRect(self) -> QRectF:
-        return self.rect_f()
+        rect = self.rect_f()
+        if self._show_keypoints and self._keypoints:
+            xs = [rect.left(), rect.right()]
+            ys = [rect.top(), rect.bottom()]
+            for kp in self._keypoints:
+                if kp.is_labeled:
+                    xs.append(kp.x)
+                    ys.append(kp.y)
+            return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        return rect
 
     def paint(
         self,
@@ -277,6 +334,28 @@ class BBoxItem(BaseAnnotationItem):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(dash_pen)
             painter.drawRect(rect)
+
+        # Draw keypoint skeleton lines (e.g. 4-corner quad outline or pose limbs).
+        if self._show_keypoints and self._keypoints and self._skeleton:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            n = len(self._keypoints)
+            for a, b in self._skeleton:
+                if not (0 <= a < n and 0 <= b < n):
+                    continue
+                kp_a = self._keypoints[a]
+                kp_b = self._keypoints[b]
+                if not (kp_a.is_labeled and kp_b.is_labeled):
+                    continue
+                style = (
+                    Qt.PenStyle.DashLine
+                    if (kp_a.visibility == KPT_OCCLUDED or kp_b.visibility == KPT_OCCLUDED)
+                    else Qt.PenStyle.SolidLine
+                )
+                skel_color = QColor("#00E5FF") if self._selected_state else QColor(self._color)
+                skel_pen = QPen(skel_color, 1.8, style)
+                skel_pen.setCosmetic(True)
+                painter.setPen(skel_pen)
+                painter.drawLine(QPointF(kp_a.x, kp_a.y), QPointF(kp_b.x, kp_b.y))
 
     def hoverEnterEvent(self, event) -> None:
         self._hovered = True

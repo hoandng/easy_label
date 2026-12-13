@@ -302,3 +302,116 @@ def test_mainwindow_yolo_missing_classes_status_hint(qtbot, tmp_path: Path) -> N
     assert len(window.scene.all_items()) == 1
     assert window.workspace.missing_classes_file is True
     assert "classes.txt/data.yaml" in window.status_message_lbl.text()
+
+
+def test_draw_four_corner_cccd_keypoints_drag_visibility_save_and_reload(
+    qtbot, tmp_path: Path
+) -> None:
+    """End-to-end 4-corner CCCD workflow: click 4 corners -> auto-BBox -> drag -> save -> reload."""
+    img_dir = tmp_path / "cccd_images"
+    img_dir.mkdir()
+    Image.new("RGB", (640, 480), color=(30, 50, 70)).save(img_dir / "cccd_01.png")
+
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_image_folder(img_dir)
+    window.view.zoom_actual()
+
+    # Switch to Keypoint tool (K) — default schema is 4 Corners (CCCD)
+    window.view.set_tool("draw_keypoint")
+    assert window.view.active_tool_name == "draw_keypoint"
+
+    vp = window.view.viewport()
+    corners = [(100.0, 80.0), (500.0, 90.0), (490.0, 340.0), (110.0, 330.0)]
+    for idx, (cx, cy) in enumerate(corners):
+        pt = _viewport_pos(window, cx, cy)
+        mods = Qt.KeyboardModifier.ShiftModifier if idx == 2 else Qt.KeyboardModifier.NoModifier
+        qtbot.mousePress(vp, Qt.MouseButton.LeftButton, mods, pos=pt)
+        qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, mods, pos=pt)
+
+    rec = window.workspace.current_record
+    assert rec is not None
+    assert len(rec.annotations) == 1
+    ann = rec.annotations[0]
+    assert len(ann.keypoints) == 4
+    # Corner #3 (index 2) was Shift+Clicked -> Occluded (1)
+    assert ann.keypoints[0].visibility == 2
+    assert ann.keypoints[2].visibility == 1
+    # Auto-upgraded from plain yolo to yolo_pose so keypoints won't be lost on save!
+    assert window.workspace.active_format_name == "yolo_pose"
+    assert window.format_combo.currentData() == "yolo_pose"
+    # Tight BBox encloses all 4 corners
+    b = ann.geometry.bounding_box()
+    assert b.xmin == pytest.approx(100.0, abs=1.5)
+    assert b.ymin == pytest.approx(80.0, abs=1.5)
+    assert b.xmax == pytest.approx(500.0, abs=1.5)
+    assert b.ymax == pytest.approx(340.0, abs=1.5)
+
+    # Drag corner #1 in SelectTool and verify Undo restores it
+    window.view.set_tool("select")
+    orig_kp0 = ann.keypoints[0]
+    p_start = _viewport_pos(window, orig_kp0.x, orig_kp0.y)
+    p_end = _viewport_pos(window, 70.0, 60.0)
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=p_start)
+    qtbot.mouseMove(vp, pos=p_end)
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=p_end)
+    assert ann.keypoints[0].x == pytest.approx(70.0, abs=1.5)
+    assert ann.keypoints[0].y == pytest.approx(60.0, abs=1.5)
+
+    window.undo_stack.undo()
+    assert ann.keypoints[0] == orig_kp0
+
+    # Right-click corner #1 toggles Visible (2) -> Occluded (1)
+    qtbot.mousePress(vp, Qt.MouseButton.RightButton, pos=p_start)
+    qtbot.mouseRelease(vp, Qt.MouseButton.RightButton, pos=p_start)
+    assert ann.keypoints[0].visibility == 1
+    window.undo_stack.undo()
+    assert ann.keypoints[0].visibility == 2
+
+    # Save YOLO-Pose (.txt + data.yaml) and reload in a fresh MainWindow
+    window.save_current_image()
+    assert (img_dir / "cccd_01.txt").is_file()
+    assert (img_dir / "data.yaml").is_file()
+
+    window2 = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window2)
+    window2.show()
+    window2.open_image_folder(img_dir)
+    assert window2.workspace.active_format_name == "yolo_pose"
+    assert len(window2.scene.all_items()) == 1
+    assert len(window2.scene.all_items()[0].keypoints_model()) == 4
+
+
+def test_attach_keypoints_to_selected_bbox(qtbot, tmp_path: Path) -> None:
+    """Drawing a BBox first then clicking with Keypoint tool attaches points to that selected box."""
+    img_dir = tmp_path / "attach_kpts"
+    img_dir.mkdir()
+    Image.new("RGB", (400, 300)).save(img_dir / "card.png")
+
+    window = MainWindow(settings=AppSettings(auto_save=False), persist_settings=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_image_folder(img_dir)
+    window.view.zoom_actual()
+
+    # 1. Draw a box first
+    vp = window.view.viewport()
+    window.view.set_tool("draw_bbox")
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 50.0, 50.0))
+    qtbot.mouseMove(vp, pos=_viewport_pos(window, 250.0, 200.0))
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 250.0, 200.0))
+
+    rec = window.workspace.current_record
+    assert rec is not None and len(rec.annotations) == 1
+    assert window.scene.selected_id == rec.annotations[0].id
+
+    # 2. Switch to Keypoint tool and click 2 corners inside the selected box
+    window.view.set_tool("draw_keypoint")
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 60.0, 60.0))
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 60.0, 60.0))
+    qtbot.mousePress(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 240.0, 65.0))
+    qtbot.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=_viewport_pos(window, 240.0, 65.0))
+
+    assert len(rec.annotations) == 1
+    assert sum(1 for kp in rec.annotations[0].keypoints if kp.is_labeled) == 2

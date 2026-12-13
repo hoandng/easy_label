@@ -1,4 +1,4 @@
-"""Precision numeric Inspector dock panel for direct float64 bounding box editing."""
+"""Precision numeric Inspector dock panel for direct float64 bounding box & keypoint editing."""
 
 from __future__ import annotations
 
@@ -7,23 +7,39 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.core.classes import ClassRegistry
-from src.core.geometry import BBox2D
-from src.core.models import Annotation
+from src.core.geometry import (
+    KPT_NOT_LABELED,
+    KPT_OCCLUDED,
+    KPT_VISIBLE,
+    BBox2D,
+    Keypoint2D,
+    clamp_coord,
+)
+from src.core.models import Annotation, BBoxAnnotation
 from src.core.validation import clamp_and_validate_bbox
+
+_VIS_LABELS: dict[int, str] = {
+    KPT_NOT_LABELED: "Absent (0)",
+    KPT_OCCLUDED: "Occluded (1)",
+    KPT_VISIBLE: "Visible (2)",
+}
 
 
 class InspectorPanel(QWidget):
-    """View & edit exact bounding box coordinates (`xmin/ymin/xmax/ymax` or `cx/cy/w/h`)."""
+    """View & edit exact bounding box and keypoint float64 coordinates."""
 
     geometry_committed = pyqtSignal(str, object)  # annotation_id, new_bbox: BBox2D
+    keypoints_committed = pyqtSignal(str, object)  # annotation_id, new_keypoints: list[Keypoint2D]
     class_committed = pyqtSignal(str, int)  # annotation_id, new_class_id
     mode_changed = pyqtSignal(str)  # "xyxy" | "cxcywh"
 
@@ -31,10 +47,12 @@ class InspectorPanel(QWidget):
         super().__init__(parent)
         self._annotation_id: str | None = None
         self._current_bbox: BBox2D | None = None
+        self._current_keypoints: list[Keypoint2D] = []
         self._image_width: int = 0
         self._image_height: int = 0
         self._updating: bool = False
         self._user_edited: bool = False
+        self._kp_user_edited: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -86,6 +104,38 @@ class InspectorPanel(QWidget):
         self.derived_label = QLabel("No box selected")
         self.derived_label.setWordWrap(True)
         layout.addWidget(self.derived_label)
+
+        # Keypoints inspector section (shown when selected annotation has keypoints)
+        self.kpt_group = QGroupBox("Keypoints")
+        kpt_layout = QVBoxLayout(self.kpt_group)
+        kpt_layout.setSpacing(6)
+
+        self.kp_list = QListWidget()
+        self.kp_list.setMaximumHeight(110)
+        self.kp_list.currentRowChanged.connect(self._on_kp_row_changed)
+        kpt_layout.addWidget(self.kp_list)
+
+        kp_form = QFormLayout()
+        kp_form.setSpacing(4)
+        self.kp_x_spin = self._make_kp_spinbox()
+        self.kp_y_spin = self._make_kp_spinbox()
+        self.kp_vis_combo = QComboBox()
+        self.kp_vis_combo.addItem("Visible (2)", KPT_VISIBLE)
+        self.kp_vis_combo.addItem("Occluded (1)", KPT_OCCLUDED)
+        self.kp_vis_combo.addItem("Not Labeled (0)", KPT_NOT_LABELED)
+        self.kp_vis_combo.currentIndexChanged.connect(self._on_kp_vis_changed)
+
+        kp_form.addRow("x:", self.kp_x_spin)
+        kp_form.addRow("y:", self.kp_y_spin)
+        kp_form.addRow("visibility:", self.kp_vis_combo)
+        kpt_layout.addLayout(kp_form)
+
+        self.kp_apply_btn = QPushButton("Apply Keypoint")
+        self.kp_apply_btn.clicked.connect(self._commit_keypoint)
+        kpt_layout.addWidget(self.kp_apply_btn)
+
+        self.kpt_group.hide()
+        layout.addWidget(self.kpt_group)
         layout.addStretch(1)
 
         self._set_controls_enabled(False)
@@ -99,6 +149,15 @@ class InspectorPanel(QWidget):
         spin.editingFinished.connect(self._commit_geometry_if_edited)
         return spin
 
+    def _make_kp_spinbox(self) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setDecimals(4)
+        spin.setRange(0.0, 100000.0)
+        spin.setSingleStep(1.0)
+        spin.valueChanged.connect(self._on_kp_value_changed)
+        spin.editingFinished.connect(self._commit_kp_if_edited)
+        return spin
+
     def _on_spin_value_changed(self) -> None:
         if not self._updating:
             self._user_edited = True
@@ -106,6 +165,19 @@ class InspectorPanel(QWidget):
     def _commit_geometry_if_edited(self) -> None:
         if self._user_edited:
             self._commit_geometry()
+
+    def _on_kp_value_changed(self) -> None:
+        if not self._updating:
+            self._kp_user_edited = True
+
+    def _on_kp_vis_changed(self) -> None:
+        if not self._updating:
+            self._kp_user_edited = True
+            self._commit_keypoint()
+
+    def _commit_kp_if_edited(self) -> None:
+        if self._kp_user_edited:
+            self._commit_keypoint()
 
     @property
     def mode(self) -> str:
@@ -130,6 +202,8 @@ class InspectorPanel(QWidget):
             self.spin_1.setMaximum(max_h)
             self.spin_2.setMaximum(max_w)
             self.spin_3.setMaximum(max_h)
+            self.kp_x_spin.setMaximum(max_w)
+            self.kp_y_spin.setMaximum(max_h)
         finally:
             self._updating = False
 
@@ -141,6 +215,7 @@ class InspectorPanel(QWidget):
         image_height: int,
     ) -> None:
         self.set_image_bounds(image_width, image_height)
+        prev_kp_row = self.kp_list.currentRow()
         self._updating = True
         try:
             self.class_combo.clear()
@@ -150,12 +225,17 @@ class InspectorPanel(QWidget):
             if annotation is None:
                 self._annotation_id = None
                 self._current_bbox = None
+                self._current_keypoints = []
                 self._set_controls_enabled(False)
+                self.kpt_group.hide()
                 self.derived_label.setText("No box selected")
                 return
 
             self._annotation_id = annotation.id
             self._current_bbox = annotation.geometry.bounding_box()
+            self._current_keypoints = (
+                list(annotation.keypoints) if isinstance(annotation, BBoxAnnotation) else []
+            )
             self._set_controls_enabled(True)
 
             for i in range(self.class_combo.count()):
@@ -164,7 +244,9 @@ class InspectorPanel(QWidget):
                     break
 
             self._populate_fields()
+            self._populate_keypoints(selected_row=prev_kp_row)
             self._user_edited = False
+            self._kp_user_edited = False
         finally:
             self._updating = False
 
@@ -229,6 +311,79 @@ class InspectorPanel(QWidget):
 
         self.derived_label.setText(summary)
 
+    def _populate_keypoints(self, *, selected_row: int = 0) -> None:
+        self.kp_list.clear()
+        if not self._current_keypoints:
+            self.kpt_group.hide()
+            return
+        self.kpt_group.show()
+        for idx, kp in enumerate(self._current_keypoints):
+            name = kp.name or f"kp_{idx + 1}"
+            vis_text = _VIS_LABELS.get(kp.visibility, str(kp.visibility))
+            if kp.is_labeled:
+                text = f"#{idx + 1} {name}: ({kp.x:.2f}, {kp.y:.2f}) [{vis_text}]"
+            else:
+                text = f"#{idx + 1} {name}: — [{vis_text}]"
+            self.kp_list.addItem(text)
+
+        row = selected_row if 0 <= selected_row < len(self._current_keypoints) else 0
+        self.kp_list.setCurrentRow(row)
+        self._load_kp_fields(row)
+
+    def _load_kp_fields(self, row: int) -> None:
+        if not (0 <= row < len(self._current_keypoints)):
+            return
+        kp = self._current_keypoints[row]
+        self.kp_x_spin.setValue(kp.x)
+        self.kp_y_spin.setValue(kp.y)
+        for i in range(self.kp_vis_combo.count()):
+            if int(self.kp_vis_combo.itemData(i)) == kp.visibility:
+                self.kp_vis_combo.setCurrentIndex(i)
+                break
+
+    def _on_kp_row_changed(self, row: int) -> None:
+        if self._updating or not (0 <= row < len(self._current_keypoints)):
+            return
+        self._updating = True
+        try:
+            self._load_kp_fields(row)
+            self._kp_user_edited = False
+        finally:
+            self._updating = False
+
+    def _commit_keypoint(self) -> None:
+        if self._updating or self._annotation_id is None or not self._current_keypoints:
+            return
+        row = self.kp_list.currentRow()
+        if not (0 <= row < len(self._current_keypoints)):
+            return
+
+        old_kp = self._current_keypoints[row]
+        vis = int(self.kp_vis_combo.currentData())
+        x = self.kp_x_spin.value()
+        y = self.kp_y_spin.value()
+        if self._image_width > 0 and self._image_height > 0:
+            x = clamp_coord(x, self._image_width)
+            y = clamp_coord(y, self._image_height)
+
+        new_kp = (
+            Keypoint2D(0.0, 0.0, KPT_NOT_LABELED, name=old_kp.name)
+            if vis == KPT_NOT_LABELED
+            else Keypoint2D(x, y, vis, name=old_kp.name)
+        )
+        self._kp_user_edited = False
+
+        changed = (
+            new_kp.visibility != old_kp.visibility
+            or abs(new_kp.x - old_kp.x) > 1e-6
+            or abs(new_kp.y - old_kp.y) > 1e-6
+        )
+        if changed:
+            updated = list(self._current_keypoints)
+            updated[row] = new_kp
+            self._current_keypoints = updated
+            self.keypoints_committed.emit(self._annotation_id, updated)
+
     def _on_mode_changed(self) -> None:
         self._update_field_labels()
         self._updating = True
@@ -265,7 +420,6 @@ class InspectorPanel(QWidget):
             validated = candidate if candidate.is_valid() else None
 
         if validated is None:
-            # Revert invalid degenerate entry cleanly.
             self._updating = True
             try:
                 self._populate_fields()

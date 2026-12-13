@@ -8,7 +8,90 @@ from typing import Any
 from uuid import uuid4
 
 from src.core.classes import ClassRegistry
-from src.core.geometry import BBox2D, Geometry
+from src.core.geometry import BBox2D, Geometry, Keypoint2D
+
+
+@dataclass
+class KeypointSchema:
+    """Defines ordered keypoint names, dimensionality (2 or 3), and skeleton links."""
+
+    names: list[str] = field(
+        default_factory=lambda: ["top_left", "top_right", "bottom_right", "bottom_left"]
+    )
+    dim: int = 3  # 3 = (x, y, visibility), 2 = (x, y)
+    skeleton: list[tuple[int, int]] = field(
+        default_factory=lambda: [(0, 1), (1, 2), (2, 3), (3, 0)]
+    )
+
+    @property
+    def num_keypoints(self) -> int:
+        return len(self.names)
+
+    @property
+    def kpt_shape(self) -> list[int]:
+        return [len(self.names), 2 if int(self.dim) == 2 else 3]
+
+    def name_for(self, index: int) -> str:
+        if 0 <= index < len(self.names):
+            return self.names[index]
+        return f"kp_{index + 1}"
+
+    def clone(self) -> KeypointSchema:
+        return KeypointSchema(
+            names=list(self.names),
+            dim=self.dim,
+            skeleton=[(int(a), int(b)) for a, b in self.skeleton],
+        )
+
+    @classmethod
+    def four_corners(cls) -> KeypointSchema:
+        """Preset for 4-corner objects (CCCD / ID cards, documents, license plates)."""
+        return cls(
+            names=["top_left", "top_right", "bottom_right", "bottom_left"],
+            dim=3,
+            skeleton=[(0, 1), (1, 2), (2, 3), (3, 0)],
+        )
+
+    @classmethod
+    def coco_pose_17(cls) -> KeypointSchema:
+        """Preset for standard COCO 17-keypoint human pose."""
+        return cls(
+            names=[
+                "nose",
+                "left_eye",
+                "right_eye",
+                "left_ear",
+                "right_ear",
+                "left_shoulder",
+                "right_shoulder",
+                "left_elbow",
+                "right_elbow",
+                "left_wrist",
+                "right_wrist",
+                "left_hip",
+                "right_hip",
+                "left_knee",
+                "right_knee",
+                "left_ankle",
+                "right_ankle",
+            ],
+            dim=3,
+            skeleton=[
+                (0, 1), (0, 2), (1, 3), (2, 4),
+                (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+                (5, 11), (6, 12), (11, 12),
+                (11, 13), (13, 15), (12, 14), (14, 16),
+            ],
+        )
+
+    @classmethod
+    def custom(cls, count: int, *, dim: int = 3, closed_loop: bool = False) -> KeypointSchema:
+        n = max(1, int(count))
+        names = [f"kp_{i + 1}" for i in range(n)]
+        skeleton = [(i, i + 1) for i in range(n - 1)]
+        if closed_loop and n >= 3:
+            skeleton.append((n - 1, 0))
+        return cls(names=names, dim=2 if int(dim) == 2 else 3, skeleton=skeleton)
 
 
 def new_annotation_id() -> str:
@@ -48,9 +131,10 @@ class Annotation:
 
 @dataclass
 class BBoxAnnotation(Annotation):
-    """Concrete 2D axis-aligned bounding box annotation."""
+    """Concrete 2D axis-aligned bounding box annotation with optional ordered keypoints."""
 
     geometry: BBox2D = field(default_factory=lambda: BBox2D(0.0, 0.0, 1.0, 1.0))
+    keypoints: list[Keypoint2D] = field(default_factory=list)
 
     @property
     def bbox(self) -> BBox2D:
@@ -60,10 +144,15 @@ class BBoxAnnotation(Annotation):
     def bbox(self, value: BBox2D) -> None:
         self.geometry = value
 
+    @property
+    def has_keypoints(self) -> bool:
+        return len(self.keypoints) > 0
+
     def clone(self, *, keep_id: bool = True) -> BBoxAnnotation:
         return BBoxAnnotation(
             class_id=self.class_id,
             geometry=self.geometry,
+            keypoints=list(self.keypoints),
             id=self.id if keep_id else new_annotation_id(),
             visible=self.visible,
             difficult=self.difficult,
@@ -151,10 +240,11 @@ class ImageRecord:
 
 @dataclass
 class Dataset:
-    """In-memory collection of images and their shared class registry."""
+    """In-memory collection of images, shared class registry, and keypoint schema."""
 
     images: list[ImageRecord] = field(default_factory=list)
     classes: ClassRegistry = field(default_factory=ClassRegistry)
+    keypoint_schema: KeypointSchema = field(default_factory=KeypointSchema.four_corners)
     root_dir: Path | None = None
     label_dir: Path | None = None
 

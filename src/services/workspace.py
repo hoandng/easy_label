@@ -8,18 +8,22 @@ from pathlib import Path
 from typing import Literal
 
 from src.core.classes import ClassRegistry
-from src.core.models import Dataset, ImageRecord
+from src.core.models import Dataset, ImageRecord, KeypointSchema
 from src.formats import (
     AnnotationFormat,
     ExportOptions,
     FormatRegistry,
+    YoloPoseFormat,
     create_default_registry,
     discover_and_load_yolo_classes,
     find_yolo_classes_file,
+    is_yolo_pose_label_file,
     load_classes_txt,
     load_data_yaml,
+    load_keypoint_schema_from_yaml,
     save_classes_txt,
     save_data_yaml,
+    save_pose_data_yaml,
 )
 from src.services.image_loader import probe_image_metadata, scan_image_folder
 
@@ -191,7 +195,7 @@ def discover_label_sources(
     filter_key = format_filter.strip().lower() if format_filter else None
     discovered: list[DiscoveredLabelSource] = []
 
-    # 1. Per-image formats (YOLO, Pascal VOC, and any future per-image adapters)
+    # 1. Per-image formats (YOLO, YOLO-Pose, Pascal VOC, and any future per-image adapters)
     per_image_formats = [
         fmt
         for fmt in format_registry.all_formats()
@@ -199,33 +203,62 @@ def discover_label_sources(
     ]
     if per_image_formats:
         for cand_dir in _candidate_label_dirs(resolved_img_dir):
+            try:
+                entries = list(cand_dir.iterdir())
+            except OSError:
+                continue
+
+            # Disambiguate `.txt` directories between plain YOLO and YOLO-Pose when unfiltered.
+            txt_matched_files = [
+                entry
+                for entry in entries
+                if entry.is_file()
+                and entry.suffix.lower() == ".txt"
+                and entry.name.lower() not in _IGNORED_YOLO_TXT_NAMES
+                and entry.stem in image_stems
+            ]
+            cls_file = find_yolo_classes_file(cand_dir, image_dir=resolved_img_dir)
+            has_pose_yaml = (
+                cls_file is not None and load_keypoint_schema_from_yaml(cls_file) is not None
+            )
+            has_pose_txt = any(is_yolo_pose_label_file(f) for f in txt_matched_files[:10])
+            is_pose_dir = has_pose_txt or (has_pose_yaml and len(txt_matched_files) > 0)
+
             for fmt in per_image_formats:
-                ext = fmt.file_extension.lower()
-                matched = 0
-                try:
-                    entries = list(cand_dir.iterdir())
-                except OSError:
-                    continue
-                for entry in entries:
-                    if not entry.is_file() or entry.suffix.lower() != ext:
+                if fmt.name in ("yolo", "yolo_pose"):
+                    if not txt_matched_files:
                         continue
-                    if fmt.name == "yolo" and entry.name.lower() in _IGNORED_YOLO_TXT_NAMES:
-                        continue
-                    if entry.stem in image_stems:
-                        matched += 1
-                if matched > 0:
-                    cls_file = (
-                        find_yolo_classes_file(cand_dir, image_dir=resolved_img_dir)
-                        if fmt.name == "yolo"
-                        else None
+                    if filter_key is None:
+                        if fmt.name == "yolo" and is_pose_dir:
+                            continue
+                        if fmt.name == "yolo_pose" and not is_pose_dir:
+                            continue
+                    discovered.append(
+                        DiscoveredLabelSource(
+                            format_name=fmt.name,
+                            display_name=fmt.display_name,
+                            label_target=cand_dir,
+                            matched_count=len(txt_matched_files),
+                            classes_file=cls_file,
+                        )
                     )
+                    continue
+
+                ext = fmt.file_extension.lower()
+                matched = sum(
+                    1
+                    for entry in entries
+                    if entry.is_file()
+                    and entry.suffix.lower() == ext
+                    and entry.stem in image_stems
+                )
+                if matched > 0:
                     discovered.append(
                         DiscoveredLabelSource(
                             format_name=fmt.name,
                             display_name=fmt.display_name,
                             label_target=cand_dir,
                             matched_count=matched,
-                            classes_file=cls_file,
                         )
                     )
 
@@ -380,7 +413,7 @@ class WorkspaceService:
             self.label_target.parent if self.label_target.suffix else self.label_target
         )
 
-        # Auto-discover classes.txt / data.yaml up to 2 parent levels if present.
+        # Auto-discover classes.txt / data.yaml (and optional kpt_shape) up to 2 parent levels.
         classes_file = find_yolo_classes_file(self.dataset.label_dir, image_dir=image_dir)
         if classes_file is not None:
             discover_and_load_yolo_classes(
@@ -388,6 +421,9 @@ class WorkspaceService:
                 image_dir=image_dir,
                 registry=self.dataset.classes,
             )
+            yaml_schema = load_keypoint_schema_from_yaml(classes_file)
+            if yaml_schema is not None:
+                self.dataset.keypoint_schema = yaml_schema
 
         if preload_labels and self.label_target is not None:
             if fmt.kind == "dataset":
@@ -402,7 +438,7 @@ class WorkspaceService:
                 self._preload_per_image_labels()
 
         self.missing_classes_file = (
-            fmt.name == "yolo"
+            fmt.name in ("yolo", "yolo_pose")
             and self.total_annotation_count() > 0
             and classes_file is None
         )
@@ -459,6 +495,9 @@ class WorkspaceService:
                     image_dir=self.dataset.root_dir,
                     registry=self.dataset.classes,
                 )
+                yaml_schema = load_keypoint_schema_from_yaml(classes_file)
+                if yaml_schema is not None:
+                    self.dataset.keypoint_schema = yaml_schema
 
         if self.label_target is not None:
             if fmt.kind == "dataset":
@@ -473,7 +512,9 @@ class WorkspaceService:
                 self._preload_per_image_labels()
 
         total = self.total_annotation_count()
-        self.missing_classes_file = fmt.name == "yolo" and total > 0 and classes_file is None
+        self.missing_classes_file = (
+            fmt.name in ("yolo", "yolo_pose") and total > 0 and classes_file is None
+        )
         return total
 
     def _resolve_per_image_label_dir(self) -> Path | None:
@@ -485,6 +526,28 @@ class WorkspaceService:
             return self.label_target.parent
         return self.label_target
 
+    def _load_per_image_record(self, rec: ImageRecord, lbl_path: Path) -> None:
+        fmt = self.active_format
+        if isinstance(fmt, YoloPoseFormat):
+            anns = fmt.load_image(
+                rec,
+                lbl_path,
+                self.dataset.classes,
+                keypoint_schema=self.dataset.keypoint_schema,
+            )
+            max_kpts = max((len(a.keypoints) for a in anns), default=0)
+            if max_kpts > 0 and max_kpts != self.dataset.keypoint_schema.num_keypoints:
+                self.dataset.keypoint_schema = KeypointSchema.custom(
+                    max_kpts,
+                    dim=self.dataset.keypoint_schema.dim,
+                    closed_loop=(max_kpts == 4),
+                )
+            rec.annotations = list(anns)
+        else:
+            rec.annotations = list(fmt.load_image(rec, lbl_path, self.dataset.classes))
+        rec.label_path = lbl_path
+        rec.dirty = False
+
     def _preload_per_image_labels(self) -> None:
         """Load per-image annotations for all images that have existing label files."""
         fmt = self.active_format
@@ -495,9 +558,7 @@ class WorkspaceService:
             lbl_path = fmt.label_path_for(rec.image_path, label_dir)
             if lbl_path.is_file():
                 self.ensure_record_metadata(rec)
-                rec.annotations = list(fmt.load_image(rec, lbl_path, self.dataset.classes))
-                rec.label_path = lbl_path
-                rec.dirty = False
+                self._load_per_image_record(rec, lbl_path)
                 self._loaded_records.add(rec.image_path.resolve())
 
     def set_active_format(
@@ -550,9 +611,7 @@ class WorkspaceService:
             if label_dir is not None and label_dir.is_dir():
                 lbl_path = fmt.label_path_for(record.image_path, label_dir)
                 if lbl_path.is_file():
-                    record.annotations = list(fmt.load_image(record, lbl_path, self.dataset.classes))
-                    record.label_path = lbl_path
-                    record.dirty = False
+                    self._load_per_image_record(record, lbl_path)
         self._loaded_records.add(resolved)
         return record
 
@@ -583,15 +642,33 @@ class WorkspaceService:
         assert label_dir is not None
         label_dir.mkdir(parents=True, exist_ok=True)
         lbl_path = fmt.label_path_for(record.image_path, label_dir)
-        out_path = fmt.save_image(
-            record,
-            lbl_path,
-            self.dataset.classes,
-            options=self.export_options,
-        )
-        if fmt.name == "yolo" and self.export_options.write_classes_file and len(self.dataset.classes) > 0:
-            save_classes_txt(label_dir / "classes.txt", self.dataset.classes)
-            self.missing_classes_file = False
+        if isinstance(fmt, YoloPoseFormat):
+            out_path = fmt.save_image(
+                record,
+                lbl_path,
+                self.dataset.classes,
+                options=self.export_options,
+                keypoint_schema=self.dataset.keypoint_schema,
+            )
+            if self.export_options.write_classes_file and len(self.dataset.classes) > 0:
+                save_classes_txt(label_dir / "classes.txt", self.dataset.classes)
+                save_pose_data_yaml(
+                    label_dir / "data.yaml",
+                    self.dataset.classes,
+                    self.dataset.keypoint_schema,
+                    dataset_root=self.dataset.root_dir,
+                )
+                self.missing_classes_file = False
+        else:
+            out_path = fmt.save_image(
+                record,
+                lbl_path,
+                self.dataset.classes,
+                options=self.export_options,
+            )
+            if fmt.name == "yolo" and self.export_options.write_classes_file and len(self.dataset.classes) > 0:
+                save_classes_txt(label_dir / "classes.txt", self.dataset.classes)
+                self.missing_classes_file = False
         record.label_path = out_path
         record.dirty = False
         return out_path

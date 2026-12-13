@@ -19,6 +19,7 @@ class ShortcutMap:
 
     # Tools & Editing
     draw_bbox: str = "W"
+    draw_keypoint: str = "K"
     select_tool: str = "V"
     delete_box: str = "Delete"
     duplicate_box: str = "Ctrl+D"
@@ -36,6 +37,7 @@ class ShortcutMap:
     toggle_center: str = "C"
     toggle_labels: str = "T"
     toggle_dimensions: str = "M"
+    toggle_keypoints: str = "P"
     toggle_crosshair: str = "X"
     toggle_loupe: str = "L"
     toggle_pixel_grid: str = "G"

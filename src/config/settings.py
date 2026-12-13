@@ -34,6 +34,7 @@ class AppSettings:
     show_center: bool = True
     show_labels: bool = True
     show_dimensions: bool = True
+    show_keypoints: bool = True
     show_crosshair: bool = True
     show_pixel_grid: bool = True
     pixel_grid_min_zoom: float = 8.0

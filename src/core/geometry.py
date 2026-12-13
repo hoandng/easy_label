@@ -278,3 +278,137 @@ def snap_coord(value: float, enabled: bool) -> float:
 def clamp_coord(value: float, maximum: float) -> float:
     """Clamp a single coordinate to `[0.0, maximum]`."""
     return min(max(float(value), 0.0), float(maximum))
+
+
+# COCO / YOLO-Pose keypoint visibility constants:
+# 0 = not labeled / absent, 1 = labeled but occluded, 2 = labeled and visible.
+KPT_NOT_LABELED = 0
+KPT_OCCLUDED = 1
+KPT_VISIBLE = 2
+
+
+@dataclass(frozen=True, slots=True)
+class Keypoint2D:
+    """Single 2D keypoint in original image pixel float64 space `[0.0, W] x [0.0, H]`."""
+
+    x: float
+    y: float
+    visibility: int = KPT_VISIBLE
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "x", float(self.x))
+        object.__setattr__(self, "y", float(self.y))
+        vis = int(self.visibility)
+        if vis not in (KPT_NOT_LABELED, KPT_OCCLUDED, KPT_VISIBLE):
+            vis = KPT_VISIBLE if vis > 0 else KPT_NOT_LABELED
+        object.__setattr__(self, "visibility", vis)
+
+    @property
+    def is_labeled(self) -> bool:
+        return self.visibility > KPT_NOT_LABELED
+
+    def clamp(self, image_width: float, image_height: float) -> Keypoint2D:
+        if not self.is_labeled:
+            return Keypoint2D(0.0, 0.0, KPT_NOT_LABELED, self.name)
+        return Keypoint2D(
+            x=clamp_coord(self.x, image_width),
+            y=clamp_coord(self.y, image_height),
+            visibility=self.visibility,
+            name=self.name,
+        )
+
+    def translated(self, dx: float, dy: float) -> Keypoint2D:
+        if not self.is_labeled:
+            return self
+        return Keypoint2D(
+            x=self.x + float(dx),
+            y=self.y + float(dy),
+            visibility=self.visibility,
+            name=self.name,
+        )
+
+    def snap_to_pixel(self) -> Keypoint2D:
+        if not self.is_labeled:
+            return self
+        return Keypoint2D(
+            x=float(round(self.x)),
+            y=float(round(self.y)),
+            visibility=self.visibility,
+            name=self.name,
+        )
+
+    def to_yolo(
+        self,
+        image_width: float,
+        image_height: float,
+    ) -> tuple[float, float, int]:
+        """Convert to normalized YOLO-Pose `(x_norm, y_norm, visibility)` in `[0.0, 1.0]`."""
+        iw = float(image_width)
+        ih = float(image_height)
+        if iw <= 0.0 or ih <= 0.0:
+            raise ValueError(f"Image dimensions must be positive, got ({iw}, {ih})")
+        if not self.is_labeled:
+            return (0.0, 0.0, KPT_NOT_LABELED)
+        xn = min(max(self.x / iw, 0.0), 1.0)
+        yn = min(max(self.y / ih, 0.0), 1.0)
+        return (xn, yn, self.visibility)
+
+    @classmethod
+    def from_yolo(
+        cls,
+        x_norm: float,
+        y_norm: float,
+        visibility: int,
+        image_width: float,
+        image_height: float,
+        *,
+        name: str = "",
+    ) -> Keypoint2D:
+        iw = float(image_width)
+        ih = float(image_height)
+        if iw <= 0.0 or ih <= 0.0:
+            raise ValueError(f"Image dimensions must be positive, got ({iw}, {ih})")
+        vis = int(round(float(visibility)))
+        if vis <= KPT_NOT_LABELED:
+            return cls(0.0, 0.0, KPT_NOT_LABELED, name=name)
+        return cls(
+            x=clamp_coord(float(x_norm) * iw, iw),
+            y=clamp_coord(float(y_norm) * ih, ih),
+            visibility=KPT_VISIBLE if vis >= KPT_VISIBLE else KPT_OCCLUDED,
+            name=name,
+        )
+
+    def is_valid(self) -> bool:
+        return math.isfinite(self.x) and math.isfinite(self.y)
+
+
+def bbox_from_keypoints(
+    keypoints: list[Keypoint2D],
+    image_width: float,
+    image_height: float,
+    *,
+    padding: float = 0.0,
+) -> BBox2D | None:
+    """Compute a tight clamped BBox2D enclosing all labeled keypoints."""
+    labeled = [kp for kp in keypoints if kp.is_labeled and kp.is_valid()]
+    if not labeled:
+        return None
+    xs = [kp.x for kp in labeled]
+    ys = [kp.y for kp in labeled]
+    pad = max(0.0, float(padding))
+    xmin = min(xs) - pad
+    ymin = min(ys) - pad
+    xmax = max(xs) + pad
+    ymax = max(ys) + pad
+
+    # Ensure non-degenerate extent if all labeled points are collinear or a single point.
+    if xmax - xmin < 1e-3:
+        xmin -= 1.0
+        xmax += 1.0
+    if ymax - ymin < 1e-3:
+        ymin -= 1.0
+        ymax += 1.0
+
+    bbox = BBox2D(xmin, ymin, xmax, ymax).clamp(image_width, image_height)
+    return bbox if bbox.is_valid(min_size=1e-6) else None

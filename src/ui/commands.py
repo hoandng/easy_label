@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from PyQt6.QtGui import QUndoCommand
 
-from src.core.geometry import BBox2D
+from src.core.geometry import BBox2D, Keypoint2D
 from src.core.models import Annotation, BBoxAnnotation, ImageRecord
 
 SyncCallback = Callable[[str | None], None]
@@ -137,3 +137,44 @@ class ChangeClassCommand(QUndoCommand):
 
     def undo(self) -> None:
         self._apply(self._old_class_id)
+
+
+class UpdateKeypointsCommand(QUndoCommand):
+    """Undoable command to update an annotation's keypoints (and optional enclosing BBox)."""
+
+    def __init__(
+        self,
+        record: ImageRecord,
+        annotation_id: str,
+        old_bbox: BBox2D,
+        new_bbox: BBox2D,
+        old_keypoints: list[Keypoint2D],
+        new_keypoints: list[Keypoint2D],
+        on_sync: SyncCallback,
+        text: str = "Edit Keypoints",
+    ) -> None:
+        super().__init__(text)
+        self._record = record
+        self._annotation_id = annotation_id
+        self._old_bbox = old_bbox
+        self._new_bbox = new_bbox
+        self._old_keypoints = list(old_keypoints)
+        self._new_keypoints = list(new_keypoints)
+        self._on_sync = on_sync
+
+    def _apply(self, bbox: BBox2D, keypoints: list[Keypoint2D]) -> None:
+        ann = self._record.get_annotation(self._annotation_id)
+        if ann is not None:
+            if isinstance(ann, BBoxAnnotation):
+                ann.bbox = bbox
+                ann.keypoints = list(keypoints)
+            else:
+                ann.geometry = bbox
+            self._record.dirty = True
+        self._on_sync(self._annotation_id)
+
+    def redo(self) -> None:
+        self._apply(self._new_bbox, self._new_keypoints)
+
+    def undo(self) -> None:
+        self._apply(self._old_bbox, self._old_keypoints)

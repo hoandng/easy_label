@@ -34,7 +34,13 @@ from PyQt6.QtWidgets import (
 
 from src.config.settings import AppSettings
 from src.config.shortcuts import DEFAULT_SHORTCUTS, ShortcutMap
-from src.core.geometry import BBox2D
+from src.core.geometry import (
+    KPT_NOT_LABELED,
+    KPT_OCCLUDED,
+    KPT_VISIBLE,
+    BBox2D,
+    Keypoint2D,
+)
 from src.core.models import BBoxAnnotation, ImageRecord
 from src.services.converter import ConverterService
 from src.services.image_loader import load_image
@@ -45,8 +51,15 @@ from src.ui.commands import (
     ChangeClassCommand,
     DeleteAnnotationCommand,
     UpdateGeometryCommand,
+    UpdateKeypointsCommand,
 )
-from src.ui.dialogs import ClassPickerDialog, ExportDialog, LabelSourcePickerDialog, SettingsDialog
+from src.ui.dialogs import (
+    ClassPickerDialog,
+    ExportDialog,
+    KeypointSchemaDialog,
+    LabelSourcePickerDialog,
+    SettingsDialog,
+)
 from src.ui.panels import ClassPanel, FileListPanel, InspectorPanel, LabelListPanel
 from src.ui.themes import CANVAS_BACKGROUNDS, apply_theme, load_svg_icon
 
@@ -238,6 +251,19 @@ class MainWindow(QMainWindow):
         self.draw_tool_act.triggered.connect(lambda: self.view.set_tool("draw_bbox"))
         self.tool_group.addAction(self.draw_tool_act)
 
+        self.keypoint_tool_act = QAction("Keypoints", self)
+        self.keypoint_tool_act.setCheckable(True)
+        self.keypoint_tool_act.setShortcut(QKeySequence(sc.draw_keypoint))
+        self.keypoint_tool_act.setToolTip(
+            f"Draw Keypoints / 4 Corners ({sc.draw_keypoint}) — auto-creates tight BBox"
+        )
+        self.keypoint_tool_act.triggered.connect(lambda: self.view.set_tool("draw_keypoint"))
+        self.tool_group.addAction(self.keypoint_tool_act)
+
+        self.keypoint_schema_act = QAction("Keypoint Schema...", self)
+        self.keypoint_schema_act.setToolTip("Configure keypoint count, names, and skeleton (e.g. 4 Corners CCCD)")
+        self.keypoint_schema_act.triggered.connect(self.open_keypoint_schema_dialog)
+
         # Zoom
         self.zoom_in_act = QAction("Zoom In", self)
         self.zoom_in_act.setShortcut(QKeySequence(sc.zoom_in))
@@ -264,6 +290,9 @@ class MainWindow(QMainWindow):
         )
         self.dims_toggle_act = self._make_toggle_action(
             "W×H", f"Toggle Box Dimensions ({sc.toggle_dimensions})", self._on_visual_toggle, sc.toggle_dimensions
+        )
+        self.keypoints_toggle_act = self._make_toggle_action(
+            "Kpts", f"Toggle Keypoints & Skeleton ({sc.toggle_keypoints})", self._on_visual_toggle, sc.toggle_keypoints
         )
         self.crosshair_toggle_act = self._make_toggle_action(
             "Crosshair", f"Toggle Full-Canvas Crosshair ({sc.toggle_crosshair})", self._on_visual_toggle, sc.toggle_crosshair
@@ -324,6 +353,7 @@ class MainWindow(QMainWindow):
             self.redo_act: "redo",
             self.select_tool_act: "select",
             self.draw_tool_act: "draw_bbox",
+            self.keypoint_tool_act: "draw_keypoint",
             self.zoom_in_act: "zoom_in",
             self.zoom_out_act: "zoom_out",
             self.zoom_fit_act: "zoom_fit",
@@ -372,7 +402,9 @@ class MainWindow(QMainWindow):
         assert tools_menu is not None
         tools_menu.addAction(self.select_tool_act)
         tools_menu.addAction(self.draw_tool_act)
+        tools_menu.addAction(self.keypoint_tool_act)
         tools_menu.addSeparator()
+        tools_menu.addAction(self.keypoint_schema_act)
         tools_menu.addAction(self.snap_toggle_act)
 
         view_menu = mb.addMenu("&View")
@@ -385,6 +417,7 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.center_toggle_act)
         view_menu.addAction(self.labels_toggle_act)
         view_menu.addAction(self.dims_toggle_act)
+        view_menu.addAction(self.keypoints_toggle_act)
         view_menu.addAction(self.crosshair_toggle_act)
         view_menu.addAction(self.grid_toggle_act)
         view_menu.addAction(self.loupe_toggle_act)
@@ -414,6 +447,8 @@ class MainWindow(QMainWindow):
 
         tb.addAction(self.select_tool_act)
         tb.addAction(self.draw_tool_act)
+        tb.addAction(self.keypoint_tool_act)
+        tb.addAction(self.keypoint_schema_act)
         tb.addSeparator()
 
         tb.addAction(self.undo_act)
@@ -428,6 +463,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.center_toggle_act)
         tb.addAction(self.labels_toggle_act)
         tb.addAction(self.dims_toggle_act)
+        tb.addAction(self.keypoints_toggle_act)
         tb.addAction(self.crosshair_toggle_act)
         tb.addAction(self.grid_toggle_act)
         tb.addAction(self.loupe_toggle_act)
@@ -475,9 +511,14 @@ class MainWindow(QMainWindow):
         self.view.tool_changed.connect(self._on_tool_changed)
         self.view.selection_changed.connect(self._on_selection_changed)
         self.view.box_created.connect(self._on_box_created)
+        self.view.keypoints_annotation_created.connect(self._on_keypoints_annotation_created)
+        self.view.keypoint_placed_on_selected.connect(self._on_keypoint_placed_on_selected)
+        self.view.keypoint_visibility_toggled.connect(self._on_keypoint_visibility_toggled)
         self.view.geometry_preview_changed.connect(self.inspector_panel.preview_bbox)
         self.view.geometry_edit_finished.connect(self._on_geometry_edit_finished)
+        self.view.annotation_edit_finished.connect(self._on_annotation_edit_finished)
         self.view.edit_class_requested.connect(self._on_edit_class_requested)
+        self.view.tool_status_message.connect(self.status_message_lbl.setText)
 
         # Panel signals
         self.file_panel.image_selected.connect(self.load_image_at_index)
@@ -497,6 +538,7 @@ class MainWindow(QMainWindow):
         self.class_panel.save_classes_requested.connect(self.save_classes_dialog)
 
         self.inspector_panel.geometry_committed.connect(self._on_inspector_geometry_committed)
+        self.inspector_panel.keypoints_committed.connect(self._on_inspector_keypoints_committed)
         self.inspector_panel.class_committed.connect(self._on_inspector_class_committed)
         self.inspector_panel.mode_changed.connect(self._on_inspector_mode_changed)
 
@@ -507,6 +549,7 @@ class MainWindow(QMainWindow):
             (self.center_toggle_act, s.show_center),
             (self.labels_toggle_act, s.show_labels),
             (self.dims_toggle_act, s.show_dimensions),
+            (self.keypoints_toggle_act, s.show_keypoints),
             (self.crosshair_toggle_act, s.show_crosshair),
             (self.grid_toggle_act, s.show_pixel_grid),
             (self.loupe_toggle_act, s.show_loupe),
@@ -523,6 +566,8 @@ class MainWindow(QMainWindow):
         self.scene.show_center = s.show_center
         self.scene.show_labels = s.show_labels
         self.scene.show_dimensions = s.show_dimensions
+        self.scene.show_keypoints = s.show_keypoints
+        self._sync_keypoint_schema_to_canvas()
 
         self.view.snap_to_pixel = s.snap_to_pixel
         self.view.crosshair_overlay.enabled = s.show_crosshair
@@ -566,6 +611,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Dataset / Image Loading & Saving
     # ------------------------------------------------------------------
+
+    def _sync_keypoint_schema_to_canvas(self) -> None:
+        schema = self.workspace.dataset.keypoint_schema
+        self.view.keypoint_schema = schema
+        self.scene.keypoint_skeleton = list(schema.skeleton)
 
     def _sync_format_combo(self) -> None:
         self.format_combo.blockSignals(True)
@@ -634,6 +684,7 @@ class MainWindow(QMainWindow):
         )
         self.settings.active_format = self.workspace.active_format_name
         self._sync_format_combo()
+        self._sync_keypoint_schema_to_canvas()
 
         self.settings.last_image_dir = str(image_dir)
         if self.workspace.dataset.label_dir is not None:
@@ -691,6 +742,7 @@ class MainWindow(QMainWindow):
             self.workspace.dataset.classes.add("object")
 
         self.undo_stack.clear()
+        self._sync_keypoint_schema_to_canvas()
         self.class_panel.sync_classes(self.workspace.dataset.classes)
         self._active_class_id = self.class_panel.active_class_id
         self._update_active_class_color()
@@ -915,6 +967,136 @@ class MainWindow(QMainWindow):
             f"Added box ({bbox.width:.1f}×{bbox.height:.1f})"
         )
 
+    def _ensure_pose_format_if_plain_yolo(self) -> bool:
+        """Auto-upgrade plain YOLO (.txt) to YOLO-Pose (.txt) when keypoints are created."""
+        if self.workspace.active_format_name == "yolo":
+            self.workspace.set_active_format("yolo_pose", reload_from_disk=False)
+            self.settings.active_format = "yolo_pose"
+            self._sync_format_combo()
+            return True
+        return False
+
+    def _on_keypoints_annotation_created(
+        self,
+        bbox: BBox2D,
+        keypoints: list[Keypoint2D],
+    ) -> None:
+        rec = self.workspace.current_record
+        if rec is None:
+            return
+        classes = self.workspace.dataset.classes
+        class_id = self._ensure_active_class_id()
+
+        if self.settings.prompt_class_on_create:
+            cur_cls = classes.get_by_id(class_id)
+            dlg = ClassPickerDialog(
+                classes.names(),
+                default_name=cur_cls.name if cur_cls else "",
+                parent=self,
+            )
+            if dlg.exec() != ClassPickerDialog.DialogCode.Accepted:
+                return
+            chosen_name = dlg.selected_class_name()
+            if not chosen_name:
+                return
+            cls_item = classes.get_or_create(chosen_name)
+            class_id = cls_item.id
+            self._active_class_id = class_id
+            self.class_panel.sync_classes(classes, class_id)
+            self._update_active_class_color()
+
+        upgraded = self._ensure_pose_format_if_plain_yolo()
+        ann = BBoxAnnotation(class_id=class_id, geometry=bbox, keypoints=list(keypoints))
+        self.undo_stack.push(
+            AddAnnotationCommand(rec, ann, self._sync_all, text="Add Keypoint Object")
+        )
+        labeled_cnt = sum(1 for kp in keypoints if kp.is_labeled)
+        suffix = " · Format switched to YOLO-Pose (.txt)" if upgraded else ""
+        self.status_message_lbl.setText(
+            f"Added object with {labeled_cnt}/{len(keypoints)} keypoint(s){suffix}"
+        )
+
+    def _on_keypoint_placed_on_selected(
+        self,
+        annotation_id: str,
+        slot_index: int,
+        keypoint: Keypoint2D,
+    ) -> None:
+        rec = self.workspace.current_record
+        if rec is None:
+            return
+        ann = rec.get_annotation(annotation_id)
+        if not isinstance(ann, BBoxAnnotation):
+            return
+
+        schema = self.workspace.dataset.keypoint_schema
+        old_bbox = ann.bbox
+        old_kpts = list(ann.keypoints)
+        new_kpts = list(old_kpts)
+        while len(new_kpts) < max(schema.num_keypoints, slot_index + 1):
+            idx = len(new_kpts)
+            new_kpts.append(Keypoint2D(0.0, 0.0, KPT_NOT_LABELED, name=schema.name_for(idx)))
+        new_kpts[slot_index] = keypoint
+
+        new_bbox = old_bbox
+        if keypoint.is_labeled:
+            new_bbox = BBox2D(
+                min(old_bbox.xmin, keypoint.x),
+                min(old_bbox.ymin, keypoint.y),
+                max(old_bbox.xmax, keypoint.x),
+                max(old_bbox.ymax, keypoint.y),
+            ).clamp(float(rec.width), float(rec.height))
+
+        self._ensure_pose_format_if_plain_yolo()
+        self.undo_stack.push(
+            UpdateKeypointsCommand(
+                rec,
+                annotation_id,
+                old_bbox,
+                new_bbox,
+                old_kpts,
+                new_kpts,
+                self._sync_all,
+                text=f"Place Keypoint #{slot_index + 1}",
+            )
+        )
+
+    def _on_keypoint_visibility_toggled(
+        self,
+        annotation_id: str,
+        kp_index: int,
+        clear_to_zero: bool,
+    ) -> None:
+        rec = self.workspace.current_record
+        if rec is None:
+            return
+        ann = rec.get_annotation(annotation_id)
+        if not isinstance(ann, BBoxAnnotation) or not (0 <= kp_index < len(ann.keypoints)):
+            return
+
+        old_kpts = list(ann.keypoints)
+        old_kp = old_kpts[kp_index]
+        if clear_to_zero:
+            new_kp = Keypoint2D(0.0, 0.0, KPT_NOT_LABELED, name=old_kp.name)
+        else:
+            next_vis = KPT_OCCLUDED if old_kp.visibility == KPT_VISIBLE else KPT_VISIBLE
+            new_kp = Keypoint2D(old_kp.x, old_kp.y, next_vis, name=old_kp.name)
+
+        new_kpts = list(old_kpts)
+        new_kpts[kp_index] = new_kp
+        self.undo_stack.push(
+            UpdateKeypointsCommand(
+                rec,
+                annotation_id,
+                ann.bbox,
+                ann.bbox,
+                old_kpts,
+                new_kpts,
+                self._sync_all,
+                text="Toggle Keypoint Visibility",
+            )
+        )
+
     def _on_geometry_edit_finished(
         self,
         annotation_id: str,
@@ -926,6 +1108,57 @@ class MainWindow(QMainWindow):
             return
         self.undo_stack.push(
             UpdateGeometryCommand(rec, annotation_id, old_bbox, new_bbox, self._sync_all)
+        )
+
+    def _on_annotation_edit_finished(
+        self,
+        annotation_id: str,
+        old_bbox: BBox2D,
+        new_bbox: BBox2D,
+        old_keypoints: list[Keypoint2D],
+        new_keypoints: list[Keypoint2D],
+    ) -> None:
+        rec = self.workspace.current_record
+        if rec is None:
+            return
+        self.undo_stack.push(
+            UpdateKeypointsCommand(
+                rec,
+                annotation_id,
+                old_bbox,
+                new_bbox,
+                old_keypoints,
+                new_keypoints,
+                self._sync_all,
+                text="Edit Keypoint / Box",
+            )
+        )
+
+    def _on_inspector_keypoints_committed(
+        self,
+        annotation_id: str,
+        new_keypoints: list[Keypoint2D],
+    ) -> None:
+        rec = self.workspace.current_record
+        if rec is None:
+            return
+        ann = rec.get_annotation(annotation_id)
+        if not isinstance(ann, BBoxAnnotation):
+            return
+        old_kpts = list(ann.keypoints)
+        if old_kpts == new_keypoints:
+            return
+        self.undo_stack.push(
+            UpdateKeypointsCommand(
+                rec,
+                annotation_id,
+                ann.bbox,
+                ann.bbox,
+                old_kpts,
+                new_keypoints,
+                self._sync_all,
+                text="Edit Keypoint Coordinates",
+            )
         )
 
     def _on_inspector_geometry_committed(self, annotation_id: str, new_bbox: BBox2D) -> None:
@@ -997,10 +1230,18 @@ class MainWindow(QMainWindow):
         if ann is None:
             return
         offset = 10.0
-        shifted = ann.geometry.bounding_box().translated_clamped(
+        old_bbox = ann.geometry.bounding_box()
+        shifted = old_bbox.translated_clamped(
             offset, offset, float(rec.width), float(rec.height)
         )
-        dup = BBoxAnnotation(class_id=ann.class_id, geometry=shifted)
+        dx = shifted.xmin - old_bbox.xmin
+        dy = shifted.ymin - old_bbox.ymin
+        dup_kpts = (
+            [kp.translated(dx, dy).clamp(float(rec.width), float(rec.height)) for kp in ann.keypoints]
+            if isinstance(ann, BBoxAnnotation) and ann.has_keypoints
+            else []
+        )
+        dup = BBoxAnnotation(class_id=ann.class_id, geometry=shifted, keypoints=dup_kpts)
         self.undo_stack.push(
             AddAnnotationCommand(rec, dup, self._sync_all, text="Duplicate Bounding Box")
         )
@@ -1146,6 +1387,19 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Export Error", f"Failed to export annotations:\n{exc}")
 
+    def open_keypoint_schema_dialog(self) -> None:
+        dlg = KeypointSchemaDialog(self.workspace.dataset.keypoint_schema, parent=self)
+        if dlg.exec() == KeypointSchemaDialog.DialogCode.Accepted:
+            self.workspace.dataset.keypoint_schema = dlg.build_schema()
+            self._sync_keypoint_schema_to_canvas()
+            rec = self.workspace.current_record
+            if rec is not None:
+                self.scene.refresh_styles(rec.annotations, self.workspace.dataset.classes)
+            schema = self.workspace.dataset.keypoint_schema
+            self.status_message_lbl.setText(
+                f"Keypoint schema updated: {schema.num_keypoints} keypoints (kpt_shape={schema.kpt_shape})"
+            )
+
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.settings, parent=self)
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
@@ -1164,6 +1418,7 @@ class MainWindow(QMainWindow):
         self.settings.show_center = self.center_toggle_act.isChecked()
         self.settings.show_labels = self.labels_toggle_act.isChecked()
         self.settings.show_dimensions = self.dims_toggle_act.isChecked()
+        self.settings.show_keypoints = self.keypoints_toggle_act.isChecked()
         self.settings.show_crosshair = self.crosshair_toggle_act.isChecked()
         self.settings.show_pixel_grid = self.grid_toggle_act.isChecked()
         self.settings.show_loupe = self.loupe_toggle_act.isChecked()
@@ -1194,6 +1449,7 @@ class MainWindow(QMainWindow):
                 if len(self.workspace.dataset.classes) == 0:
                     self.workspace.dataset.classes.add("object")
                 self.undo_stack.clear()
+                self._sync_keypoint_schema_to_canvas()
                 self.class_panel.sync_classes(self.workspace.dataset.classes)
                 self._active_class_id = self.class_panel.active_class_id
                 self._update_active_class_color()
@@ -1230,6 +1486,9 @@ class MainWindow(QMainWindow):
         if tool_name == "draw_bbox":
             self.draw_tool_act.setChecked(True)
             self.status_tool_lbl.setText("Tool: Draw Box")
+        elif tool_name == "draw_keypoint":
+            self.keypoint_tool_act.setChecked(True)
+            self.status_tool_lbl.setText("Tool: Keypoints")
         elif tool_name == "pan":
             self.status_tool_lbl.setText("Tool: Pan")
         else:

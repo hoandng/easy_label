@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.classes import ClassRegistry
-from src.core.models import Annotation
+from src.core.models import Annotation, BBoxAnnotation
 
 
 def _color_swatch_icon(hex_color: str, size: int = 12) -> QIcon:
@@ -73,7 +73,11 @@ class LabelListPanel(QWidget):
                 cls_name = cls_item.name if cls_item is not None else f"class_{ann.class_id}"
                 color = cls_item.color if cls_item is not None else "#FF5252"
                 bbox = ann.geometry.bounding_box()
-                text = f"{cls_name}  ({bbox.width:.1f}×{bbox.height:.1f})"
+                kpt_suffix = ""
+                if isinstance(ann, BBoxAnnotation) and ann.has_keypoints:
+                    labeled_kpts = sum(1 for kp in ann.keypoints if kp.is_labeled)
+                    kpt_suffix = f" · {labeled_kpts}/{len(ann.keypoints)} kpts"
+                text = f"{cls_name}  ({bbox.width:.1f}×{bbox.height:.1f}){kpt_suffix}"
 
                 item = QListWidgetItem(_color_swatch_icon(color), text)
                 item.setData(Qt.ItemDataRole.UserRole, ann.id)

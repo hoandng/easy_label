@@ -30,6 +30,8 @@ class AnnotationScene(QGraphicsScene):
         self.show_center: bool = True
         self.show_labels: bool = True
         self.show_dimensions: bool = True
+        self.show_keypoints: bool = True
+        self.keypoint_skeleton: list[tuple[int, int]] = [(0, 1), (1, 2), (2, 3), (3, 0)]
 
     @property
     def background_pixmap(self) -> QPixmap:
@@ -91,15 +93,19 @@ class AnnotationScene(QGraphicsScene):
         cls_visible = cls_item.visible if cls_item is not None else True
 
         bbox = ann.bbox if isinstance(ann, BBoxAnnotation) else ann.geometry.bounding_box()
+        keypoints = list(ann.keypoints) if isinstance(ann, BBoxAnnotation) else []
         item = BBoxItem(
             annotation_id=ann.id,
             class_id=ann.class_id,
             bbox=bbox,
+            keypoints=keypoints,
+            skeleton=self.keypoint_skeleton,
             class_name=cls_name,
             color=color,
             show_center=self.show_center,
             show_label=self.show_labels,
             show_dimensions=self.show_dimensions,
+            show_keypoints=self.show_keypoints,
         )
         item.setVisible(ann.visible and cls_visible)
         self.addItem(item)
@@ -136,6 +142,8 @@ class AnnotationScene(QGraphicsScene):
                 show_center=self.show_center,
                 show_label=self.show_labels,
                 show_dimensions=self.show_dimensions,
+                show_keypoints=self.show_keypoints,
+                skeleton=self.keypoint_skeleton,
             )
             item.setVisible(ann.visible and cls_visible)
             if not item.isVisible() and self._selected_id == ann_id:
