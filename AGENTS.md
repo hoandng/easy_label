@@ -9,7 +9,7 @@ This file defines the mandatory architectural rules, coordinate-precision invari
 ## 1. Project Overview & Scope
 
 - **App:** Desktop image annotation tool in **PyQt6** (`src/`, managed with `uv`).
-- **v1 Geometry Scope:** 2D Axis-Aligned Bounding Boxes (`BBox2D`). Keep core models (`Annotation`) and canvas items (`BaseAnnotationItem`) extensible so OBB and Polygon can be added later without breaking v1.
+- **v1 Geometry Scope:** 2D Axis-Aligned Bounding Boxes (`BBox2D`) and ordered 2D Keypoints (`Keypoint2D` with `KeypointSchema`). Keep core models (`Annotation`) and canvas items (`BaseAnnotationItem`) extensible so OBB and Polygon can be added later without breaking v1.
 - **UI Language & Theme:** English UI (standard CV/ML terminology), Dark Mode by default with a Light Mode toggle.
 
 ---
@@ -24,7 +24,8 @@ This file defines the mandatory architectural rules, coordinate-precision invari
 5. **Snap-to-Pixel:** Must be strictly **optional** (toggleable in UI/settings) and applied only during interactive drawing/editing — never silently forced on loaded or exported data.
 6. **Format-Specific Export Precision:**
    - **YOLO:** Normalized `cx cy w h` in `[0.0, 1.0]` written with high precision (default up to 10 decimal places or configurable, stripping unnecessary drift without truncating prematurely).
-   - **COCO:** `[x, y, width, height]` as `float`.
+   - **YOLO-Pose:** Normalized `cx cy w h x1 y1 [v1] ...` in `[0.0, 1.0]` with high-precision floats plus Ultralytics-compatible `data.yaml` (`kpt_shape`, `keypoint_names`, `skeleton`).
+   - **COCO:** `[x, y, width, height]` (and optional keypoints `[x, y, v, ...]`) as `float`.
    - **Pascal VOC:** `<bndbox>` supports configurable output mode: exact `float` or standard rounded `int` (explicitly controlled by user setting).
 
 ### 2.2 Image & EXIF Handling
@@ -42,14 +43,14 @@ The codebase follows a strict **Layered (Pure Core)** architecture under `src/`:
 | **Core** | `core/` | Python stdlib only | `PyQt6`, `formats/`, `services/`, `ui/` |
 | **Formats** | `formats/` | stdlib, `PyYAML`, `core/` | `PyQt6`, `services/`, `ui/` |
 | **Services** | `services/` | stdlib, `Pillow`, `core/`, `formats/` | `PyQt6.QtWidgets` (keep UI-agnostic) |
-| **Config** | `config/` | stdlib, `PyQt6.QtCore` (if using `QSettings`) | `ui/` |
+| **Config** | `config/` | stdlib, `formats/base.py` (`ExportOptions`) | `PyQt6`, `ui/` |
 | **UI** | `ui/` | `PyQt6`, `core/`, `formats/`, `services/`, `config/` | — |
 
 ### PyQt6 UI Conventions
 1. **100% Python UI:** Do NOT create or use Qt Designer `.ui` files. Build all widgets programmatically in Python.
 2. **Styling & Icons:** Keep styling in `ui/themes/dark.qss` and `ui/themes/light.qss`. Use SVG icons in `assets/icons/` for crisp HiDPI rendering.
-3. **Canvas Engine:** Use `QGraphicsView` / `QGraphicsScene` with separated `items/`, `overlays/`, and `tools/` (state machine for Select, DrawBBox, Pan). Use cosmetic pens (`pen.setCosmetic(True)`) for box outlines, center markers, and handles so line widths stay crisp at any zoom level.
-4. **Single Source of Truth & Undo/Redo:** Every mutation to annotations (add, delete, move, resize, change class, numeric inspector edit) MUST go through `QUndoCommand` on `QUndoStack` (`ui/commands.py`) so Canvas, Label List, and Inspector always stay synchronized.
+3. **Canvas Engine:** Use `QGraphicsView` / `QGraphicsScene` with separated `items/`, `overlays/`, and `tools/` (state machine for Select, DrawBBox, DrawKeypoint, Pan). Use cosmetic pens (`pen.setCosmetic(True)`) for box outlines, center markers, keypoints, and handles so line widths stay crisp at any zoom level.
+4. **Single Source of Truth & Undo/Redo:** Every mutation to annotations (add, delete, move, resize, edit keypoints, change class, numeric inspector edit) MUST go through `QUndoCommand` on `QUndoStack` (`ui/commands.py`) so Canvas, Label List, and Inspector always stay synchronized.
 
 ---
 
@@ -57,7 +58,7 @@ The codebase follows a strict **Layered (Pure Core)** architecture under `src/`:
 
 1. Every annotation format implements the abstract `AnnotationFormat` interface in `formats/base.py` and registers with `FormatRegistry`.
 2. Distinguish clearly between:
-   - **Per-image formats** (YOLO `.txt`, Pascal VOC `.xml`): read/write one file per image in the label directory.
+   - **Per-image formats** (YOLO `.txt`, YOLO-Pose `.txt`, Pascal VOC `.xml`): read/write one file per image in the label directory.
    - **Dataset-level formats** (COCO `.json`): load/save a single JSON file referencing all images in the dataset.
 3. **Convert / Export** (`services/converter.py`) must convert through the lossless internal `core/models.py` representation so precision is preserved across formats.
 
@@ -69,7 +70,7 @@ The codebase follows a strict **Layered (Pure Core)** architecture under `src/`:
 2. Use `pytest` for pure Python layers and `pytest-qt` (`qtbot`) for UI/canvas tests.
 3. **Mandatory test coverage for every change to `core/` or `formats/`:**
    - Edge cases at `[0.0, 0.0]`, `[W, H]`, and sub-pixel coordinates (e.g., `12.375`).
-   - Roundtrip precision tests: `Internal -> YOLO -> Internal`, `Internal -> COCO -> Internal`, `Internal -> Pascal VOC (float) -> Internal` verifying error `< 1e-6` px (or expected tolerance for VOC int mode).
+   - Roundtrip precision tests: `Internal -> YOLO -> Internal`, `Internal -> YOLO-Pose -> Internal`, `Internal -> COCO -> Internal`, `Internal -> Pascal VOC (float) -> Internal` verifying error `< 1e-6` px (or expected tolerance for VOC int mode).
    - EXIF-rotated image loading and 16-bit TIFF loading tests in `tests/services/test_image_loader.py`.
 4. Use `uv` for dependency management and running commands (`uv run pytest`, `uv run easy-label`).
 

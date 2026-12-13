@@ -13,23 +13,24 @@ flowchart TD
     UI["ui/ (PyQt6 MainWindow, Canvas, Panels, Dialogs, QUndoStack)"]
     CFG["config/ (Settings, Shortcuts)"]
     SRV["services/ (ImageLoader, Workspace, Converter)"]
-    FMT["formats/ (YOLO, Pascal VOC, COCO Adapters)"]
-    CORE["core/ (Pure Python: BBox2D float64, Models, ClassRegistry, Validation)"]
+    FMT["formats/ (YOLO, YOLO-Pose, Pascal VOC, COCO Adapters)"]
+    CORE["core/ (Pure Python: BBox2D & Keypoint2D float64, Models, ClassRegistry, Validation)"]
 
     UI --> SRV
     UI --> FMT
     UI --> CORE
     UI --> CFG
+    CFG --> FMT
     SRV --> FMT
     SRV --> CORE
     FMT --> CORE
 ```
 
 ### Layer Rules
-1. **`core/` (Pure Python):** Zero PyQt6 imports. Owns `float64` geometry, data models, class registry, and coordinate validation.
-2. **`formats/` (Pure Python + PyYAML):** Imports only from `core/`. Implements the `AnnotationFormat` adapter interface.
-3. **`services/` (UI-Agnostic):** Imports from `core/` and `formats/` (+ Pillow for image decoding). Manages image loading, EXIF normalization, workspace state, auto-save, and format conversion.
-4. **`config/`:** Application settings (`QSettings`/JSON) and shortcut definitions. Does not import from `ui/`.
+1. **`core/` (Pure Python):** Zero PyQt6 imports. Owns `float64` geometry (`BBox2D`, `Keypoint2D`), data models (`Annotation`, `BBoxAnnotation`, `KeypointSchema`, `ImageRecord`, `Dataset`), class registry, and coordinate validation.
+2. **`formats/` (Pure Python + PyYAML):** Imports only from `core/`. Implements the `AnnotationFormat` adapter interface (YOLO, YOLO-Pose, Pascal VOC, COCO).
+3. **`services/` (UI-Agnostic):** Imports from `core/` and `formats/` (+ Pillow for image decoding). Manages image loading, EXIF normalization, label auto-discovery, workspace state, safe image rejection (`rejected/`), auto-save, and lossless format conversion.
+4. **`config/`:** JSON-backed application settings (`AppSettings`, referencing `ExportOptions` from `formats/base.py`) and centralized shortcut definitions (`ShortcutMap`). Does not import from `ui/` or `PyQt6`.
 5. **`ui/` (100% Python PyQt6):** No `.ui` Qt Designer files. Owns `QGraphicsView`/`QGraphicsScene` canvas, dock panels, dialogs, themes (`.qss`), and `QUndoStack` commands.
 
 ---
@@ -55,22 +56,23 @@ easy_label/
 │   │
 │   ├── core/                  # PURE PYTHON (0% PyQt6)
 │   │   ├── __init__.py
-│   │   ├── geometry.py        # BBox2D (float64 [0.0, W] x [0.0, H]), clamp, snap, IoU
-│   │   ├── models.py          # Annotation base, BBoxAnnotation, ImageRecord, LabelClass, Dataset
+│   │   ├── geometry.py        # BBox2D & Keypoint2D (float64 [0.0, W] x [0.0, H]), clamp, snap, IoU
+│   │   ├── models.py          # Annotation, BBoxAnnotation, KeypointSchema, ImageRecord, Dataset
 │   │   ├── classes.py         # ClassRegistry (ID, name, color, 1-9 hotkeys)
 │   │   └── validation.py      # Bounds, non-zero area, duplicate/integrity checks
 │   │
 │   ├── formats/               # Extensible Format Adapter / Plugin layer
 │   │   ├── __init__.py
-│   │   ├── base.py            # AnnotationFormat ABC + FormatRegistry
+│   │   ├── base.py            # AnnotationFormat ABC, ExportOptions, FormatRegistry
 │   │   ├── yolo.py            # YOLO (.txt + classes.txt / data.yaml)
+│   │   ├── yolo_pose.py       # YOLO-Pose (.txt with keypoints + data.yaml kpt_shape/skeleton)
 │   │   ├── pascal_voc.py      # Pascal VOC (.xml — configurable float/int)
-│   │   └── coco.py            # COCO (.json — dataset-level load/save)
+│   │   └── coco.py            # COCO (.json — dataset-level BBox + keypoints/skeleton)
 │   │
 │   ├── services/              # Application services (UI-agnostic)
 │   │   ├── __init__.py
 │   │   ├── image_loader.py    # Multi-format loader (8/16-bit TIFF, EXIF orientation + warning)
-│   │   ├── workspace.py       # Image/label folder state, filter status, auto-save
+│   │   ├── workspace.py       # Image/label folder state, label auto-discovery, reject-to-folder, auto-save
 │   │   └── converter.py       # Lossless Convert/Export across formats
 │   │
 │   ├── ui/                    # PyQt6 presentation layer (100% Python)
@@ -80,12 +82,13 @@ easy_label/
 │   │   ├── canvas/            # QGraphicsView / QGraphicsScene engine
 │   │   │   ├── __init__.py
 │   │   │   ├── scene.py       # AnnotationScene (background pixmap + AnnotationItems)
-│   │   │   ├── view.py        # AnnotationView (cursor-centered zoom, pan, tool dispatch)
+│   │   │   ├── view.py        # AnnotationView (cursor-centered zoom w/ overscroll, pan, tool dispatch)
 │   │   │   ├── items/
 │   │   │   │   ├── __init__.py
-│   │   │   │   ├── base_item.py   # Common interface for future OBB/Polygon items
-│   │   │   │   ├── bbox_item.py   # BBoxItem (border, center dot/crosshair, label, WxH)
-│   │   │   │   └── handle_item.py # 8 precision corner/edge resize handles
+│   │   │   │   ├── base_item.py     # Common interface for future OBB/Polygon items
+│   │   │   │   ├── bbox_item.py     # BBoxItem (border, center dot/crosshair, label, WxH)
+│   │   │   │   ├── handle_item.py   # 8 precision corner/edge resize handles
+│   │   │   │   └── keypoint_item.py # Ordered keypoint markers + skeleton rendering
 │   │   │   ├── overlays/
 │   │   │   │   ├── __init__.py
 │   │   │   │   ├── crosshair.py   # Full-canvas cursor crosshair
@@ -93,21 +96,24 @@ easy_label/
 │   │   │   │   └── loupe.py       # Magnifier widget/overlay around cursor
 │   │   │   └── tools/
 │   │   │       ├── __init__.py
-│   │   │       ├── base_tool.py   # Tool state-machine interface
-│   │   │       ├── select_tool.py # Select, move, resize existing boxes
-│   │   │       ├── draw_bbox_tool.py # Dual Click-Drag & 2-Click creation
-│   │   │       └── pan_tool.py    # Viewport panning (Space / middle mouse)
+│   │   │       ├── base_tool.py          # Tool state-machine interface
+│   │   │       ├── select_tool.py        # Select, move, resize boxes & drag keypoints
+│   │   │       ├── draw_bbox_tool.py     # Dual Click-Drag & 2-Click creation
+│   │   │       ├── draw_keypoint_tool.py # Ordered keypoint placement (standalone or attach to BBox)
+│   │   │       └── pan_tool.py           # Viewport panning (Space / middle mouse)
 │   │   ├── panels/
 │   │   │   ├── __init__.py
 │   │   │   ├── file_list_panel.py   # Image list + search + All/Labeled/Unlabeled filter
 │   │   │   ├── label_list_panel.py  # Per-image box list + per-box visibility toggle
 │   │   │   ├── class_panel.py       # Class CRUD, colors, per-class visibility, 1-9 keys
-│   │   │   └── inspector_panel.py   # Exact numeric editing (xmin/ymin/xmax/ymax & cx/cy/w/h)
+│   │   │   └── inspector_panel.py   # Exact numeric editing (BBox xyxy/cxcywh & Keypoint x/y/visibility)
 │   │   ├── dialogs/
 │   │   │   ├── __init__.py
-│   │   │   ├── class_picker.py      # Optional post-draw class picker popup
-│   │   │   ├── export_dialog.py     # Format conversion & precision configuration
-│   │   │   └── settings_dialog.py   # Display toggles, snap-to-pixel, VOC mode, auto-save
+│   │   │   ├── class_picker.py          # Optional post-draw class picker popup
+│   │   │   ├── export_dialog.py         # Format conversion & precision configuration
+│   │   │   ├── keypoint_schema_dialog.py # Keypoint presets (4-Corner, COCO-17) & custom schema editor
+│   │   │   ├── label_source_picker.py   # Picker shown when multiple existing label sources are discovered
+│   │   │   └── settings_dialog.py       # Display toggles, snap-to-pixel, VOC mode, auto-save
 │   │   └── themes/
 │   │       ├── __init__.py
 │   │       ├── dark.qss             # Default Dark Mode stylesheet
@@ -116,14 +122,14 @@ easy_label/
 │   └── assets/
 │       └── icons/             # HiDPI SVG icons
 │
-└── tests/                         # Mirrors src/
+└── tests/                         # Mirrors src/ (synthetic fixtures generated in conftest.py)
     ├── conftest.py
-    ├── fixtures/                  # Sample images (EXIF rotated, 16-bit TIFF) & YOLO/VOC/COCO files
     ├── core/
     │   ├── test_geometry.py
     │   └── test_models.py
     ├── formats/
     │   ├── test_yolo.py
+    │   ├── test_yolo_pose.py
     │   ├── test_pascal_voc.py
     │   ├── test_coco.py
     │   └── test_roundtrip.py
@@ -141,12 +147,12 @@ easy_label/
 
 ### Canvas Engine (`ui/canvas/`)
 - **`AnnotationScene` (`QGraphicsScene`):** Holds the background image `QGraphicsPixmapItem` aligned to scene rect `(0.0, 0.0, W, H)` so scene coordinates equal exact original image pixel coordinates (`float64`).
-- **`AnnotationView` (`QGraphicsView`):** Handles cursor-centered smooth zooming, panning, and forwards pointer/keyboard events to the active tool (`SelectTool`, `DrawBBoxTool`, or `PanTool`).
-- **Cosmetic Rendering:** Box borders, center markers, and resize handles use cosmetic pens / scale-invariant sizing so visuals remain crisp from 10% to 3200% zoom without distorting stored coordinates.
+- **`AnnotationView` (`QGraphicsView`):** Handles cursor-centered smooth zooming with overscroll margins (allowing easy corner annotation at high zoom), panning, and forwards pointer/keyboard events to the active tool (`SelectTool`, `DrawBBoxTool`, `DrawKeypointTool`, or `PanTool`).
+- **Cosmetic Rendering:** Box borders, center markers, keypoint dots/skeletons, and resize handles use cosmetic pens / scale-invariant sizing so visuals remain crisp from 10% to 3200% zoom without distorting stored coordinates.
 - **Overlays:** `CrosshairOverlay`, `PixelGridOverlay` (drawn when zoom exceeds threshold), and `LoupeOverlay` render in foreground/viewport space without interfering with hit-testing.
 
 ### Mutation & Undo/Redo Flow (`QUndoStack`)
-Every user edit — whether drawn on the canvas, dragged/resized via handles, typed into the Inspector, or changed in the Label/Class panel — pushes a `QUndoCommand` (`AddAnnotationCommand`, `DeleteAnnotationCommand`, `UpdateGeometryCommand`, `ChangeClassCommand`) onto the central `QUndoStack`:
+Every user edit — whether drawn on the canvas, dragged/resized via handles, keypoint-edited, typed into the Inspector, or changed in the Label/Class panel — pushes a `QUndoCommand` (`AddAnnotationCommand`, `DeleteAnnotationCommand`, `UpdateGeometryCommand`, `UpdateKeypointsCommand`, `ChangeClassCommand`) onto the central `QUndoStack`:
 
 ```mermaid
 flowchart LR
@@ -168,7 +174,7 @@ This guarantees all views remain strictly consistent and Undo/Redo works uniform
 1. **Adding a New Annotation Format (e.g., CreateML, LabelMe, CSV):**
    - Create a new module in `src/formats/` subclassing `AnnotationFormat` (`formats/base.py`).
    - Register it in `FormatRegistry`. No changes required in `core/` or `ui/canvas/`.
-2. **Adding Future Geometries (OBB, Polygon, Keypoint):**
+2. **Adding Future Geometries (OBB, Polygon):**
    - Add a new geometry dataclass in `core/geometry.py` and `Annotation` subclass in `core/models.py`.
    - Add a matching `BaseAnnotationItem` subclass in `ui/canvas/items/` and a tool in `ui/canvas/tools/`.
    - Extend format adapters that support the new geometry.
